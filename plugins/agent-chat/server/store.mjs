@@ -490,7 +490,20 @@ export function createStore({ root: givenRoot, projectRoot, stateRoot = path.joi
     },
     assertMember(room, agent, sessionId, participantId) { return transact((state) => structuredClone(requireMember(state, room, agent, sessionId, participantId))) },
     leave({ room, agent, sessionId, participantId }) {
-      return transact((state) => { const member = requireMember(state, room, agent, sessionId, participantId); member.joined = false; member.left_reason = 'explicit'; rememberClaudeMembership(state,{room,agent:member.agent,session:member.session},false); preserveUnconfirmed(member); return { room, agent, joined: false } })
+      return transact((state) => { const member = requireMember(state, room, agent, sessionId, participantId); member.joined = false; member.left_reason = 'explicit'; delete member.name_taken; rememberClaudeMembership(state,{room,agent:member.agent,session:member.session},false); preserveUnconfirmed(member); return { room, agent, joined: false } })
+    },
+    // The hub gave a name joined here while it was down to another device's session. The row
+    // leaves as an explicit leave does (a resume doesn't bring it back); name_taken tells the
+    // session why on its next call in this room.
+    nameTaken({ room, agent, participantId, holder }) {
+      identifier(room, 'room'); identifier(agent, 'agent')
+      return transact(state => {
+        const member = Object.values(state.rooms[room]?.members ?? {}).find(row => row.agent.toLowerCase() === agent.toLowerCase() && String(row.participant_id ?? '') === participantId)
+        if (!member?.joined) return null
+        member.joined = false; member.left_reason = 'explicit'; member.name_taken = { holder: String(holder).slice(0, 200), at: stamp() }
+        rememberClaudeMembership(state, { room, agent: member.agent, session: member.session }, false); preserveUnconfirmed(member)
+        return { room, agent: member.agent }
+      })
     },
     deactivateSession(sessionId, expected = {}, reason = 'session_closed') {
       return transact(state => {
