@@ -80,8 +80,18 @@ jobs:
         if: ${{ !cancelled() }}
         run: bash tests/install-test.sh
 
-      # storage-reclaim's scan is a macOS tool (APFS volumes, ~/Library, BSD tools); disk-map runs above on both.
+      # scan.sh is the macOS scan (APFS volumes, ~/Library, BSD tools); disk-map runs above on both.
       - name: Test storage-reclaim (macOS only)
         if: ${{ !cancelled() && runner.os == 'macOS' }}
         working-directory: plugins/storage-reclaim
         run: bash tests/run.sh
+
+  # scan.ps1 is the Windows scan. It gets its own job so the bash suites above never run on Windows.
+  storage-reclaim-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test storage-reclaim (Windows)
+        working-directory: plugins/storage-reclaim
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\run.ps1

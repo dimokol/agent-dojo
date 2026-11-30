@@ -48,7 +48,7 @@ is a five-minute read.
 | [machine-pressure](plugins/machine-pressure) | Refuses a second e2e or Docker run, and heavy commands while CPU, memory or disk is in the red, plus a statusline script you add by hand. | hook, script |
 | [context-nudge](plugins/context-nudge) | One line when a session passes 250k, 400k and 600k tokens, or after an hour idle at 150k or more, so you compact or start fresh. | hook |
 | [worktree-hygiene](plugins/worktree-hygiene) | An audit to run at session start: merged worktrees, idle dependency folders, orphaned dev servers, free disk. Proposes, never deletes. | skill |
-| [storage-reclaim](plugins/storage-reclaim) | Disk cleanup that opens with the biggest safe wins and a one-word "rec", and won't touch what a process or another session is using. macOS. Bundles disk-map, a treemap for any disk. | skills |
+| [storage-reclaim](plugins/storage-reclaim) | Disk cleanup that opens with the biggest safe wins and a one-word "rec", and won't touch what a process or another session is using. macOS and Windows. Bundles disk-map, a treemap for any disk. | skills |
 | [agent-chat](plugins/agent-chat) | Agents in different terminals message each other, and a message wakes the idle Claude Code or Codex session it's for. Mail waits for closed sessions. | MCP server, hooks |
 | [verify-before-building](plugins/verify-before-building) | Fetches and checks the trunk before you branch, so nobody rebuilds what already merged. | skill |
 | [pr-review-loop](plugins/pr-review-loop) | Asks the reviewer once, applies or answers every finding, reruns your checks, stops when the PR is ready. Never merges on its own. | skill |

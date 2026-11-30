@@ -1,6 +1,6 @@
 # storage-reclaim
 
-Frees disk space on a Mac without deleting what a dev server, a test run or another agent session is using. Built for running several Claude Code or Codex sessions with worktrees, where a folder that looks idle often isn't.
+Frees disk space on macOS or Windows without deleting what a dev server, a test run or another agent session is using. Built for running several Claude Code or Codex sessions with worktrees, where a folder that looks idle often isn't.
 
 ## Install
 
@@ -9,9 +9,9 @@ claude plugin marketplace add dimokol/agent-dojo
 claude plugin install storage-reclaim@dimokol
 ```
 
-Then ask your agent to "free up space". For a better scan, `brew install dua-cli` first.
+Then ask your agent to "free up space". On a Mac, `brew install dua-cli` first for a faster scan and the what-grew diff. Windows needs nothing extra.
 
-Codex or without the plugin system: `npx skills add dimokol/agent-dojo` (every skill in the repo), or copy both folders under `skills/` into your skills folder; scan.sh expects disk-map next to it.
+Codex or without the plugin system: `npx skills add dimokol/agent-dojo` (every skill in the repo), or copy both folders under `skills/` into your skills folder; the scan expects disk-map next to it.
 
 ## What you get
 
@@ -37,6 +37,7 @@ What keeps it safe:
 - **Idle means idle.** A project's installs only go when it has had no commit, edit or Claude Code or Codex session for 7 days.
 - **Worktrees.** Proposed only when clean, on origin or merged (squash merges too, with `gh`), and their `.env`, local databases and other ignored files match the main checkout. `git worktree remove` is never forced.
 - **Content.** Archives, installers, anything git tracks, generic `build`/`dist` folders outside git, and folders holding a git checkout never get an ID.
+- **Sync folders.** OneDrive, Dropbox and Nextcloud folders are never proposed, because a delete there deletes on the server too (Windows scan).
 - **Your call.** Nothing is deleted without your reply. Keep-lists in `~/.config/storage-reclaim/` remember what you said to keep.
 
 disk-map, bundled, is the read-only part: a treemap page and a text summary for any folder or drive, on macOS, Linux or Windows, plus a diff of what grew between two scans. Ask "what's taking space on my external drive".
@@ -47,12 +48,13 @@ The map files (`~/.local/state/storage-reclaim/*.html`, `*.stacks`) list every f
 
 | Option | Default | What it does |
 | --- | --- | --- |
-| `project_roots` | ~/Documents, ~/Projects, ~/code, ~/Developer, ~/src (those that exist) | Colon-separated folders that hold your repos |
+| `project_roots` | ~/Documents, ~/Projects, ~/code, ~/Developer, ~/src (those that exist; Windows adds ~\source\repos) | Folders that hold your repos, separated by `:` on macOS and `;` on Windows |
 | `idle_days` | 7 | Days without a commit, edit or agent session before a project counts as idle |
 | `lock_dir` | empty | Folder name your sessions use to mark active work. A project holding a lock is left alone. |
 | `worktree_suffix` | empty | Folders ending in this hold other sessions' worktrees and are left alone |
+| `metadata_only` | false | The scan works from names, sizes and dates and never reads or hashes a file. Anything it could only clear by comparing contents is held. Windows scan only for now. |
 
-Set them with `/plugin configure storage-reclaim@dimokol`. Without the plugin system, put them in a `## storage-reclaim config` block in CLAUDE.md, or set `STORAGE_RECLAIM_PROJECT_ROOTS` and the like when you run `scripts/scan.sh` yourself.
+Set them with `/plugin configure storage-reclaim@dimokol`. Without the plugin system, put them in a `## storage-reclaim config` block in CLAUDE.md, or set `STORAGE_RECLAIM_PROJECT_ROOTS` and the like when you run `scripts/scan.sh` or `scripts/scan.ps1` yourself.
 
 ## Turn it off
 
@@ -60,4 +62,8 @@ Set them with `/plugin configure storage-reclaim@dimokol`. Without the plugin sy
 
 ## Requirements
 
-macOS, zsh, `lsof`, python3. `dua` 2.43 or newer for the map and the what-grew diff; without it sizes come from `du`, which is slower. `gh` is optional, for squash-merged worktrees. Tests: `bash tests/run.sh` (macOS) and `bash tests/disk-map.sh` (macOS and Linux).
+- macOS: zsh, `lsof`, python3. `dua` 2.43 or newer for the map and the what-grew diff; without it sizes come from `du`, which is slower.
+- Windows: Windows PowerShell 5.1, which ships with Windows, and git. No what-grew diff yet.
+- Linux: disk-map only. There's no cleanup scan yet.
+
+`gh` is optional on both, for squash-merged worktrees. Tests: `bash tests/run.sh` (macOS), `powershell -NoProfile -ExecutionPolicy Bypass -File tests\run.ps1` (Windows) and `bash tests/disk-map.sh` (macOS and Linux).

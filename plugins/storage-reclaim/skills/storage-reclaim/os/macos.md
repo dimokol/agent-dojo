@@ -1,0 +1,28 @@
+# storage-reclaim on macOS
+
+Needs zsh, `lsof` and python3. `dua` (`brew install dua-cli`, 2.43 or newer) makes the scan faster and adds the what-grew diff.
+
+## Scan
+
+```bash
+zsh <this skill's folder>/scripts/scan.sh
+```
+
+It writes only its snapshots (`~/.local/state/storage-reclaim/`) and the keep-lists on the first run. Never run `dua flamegraph`: it opens the user's browser and can't write to a file.
+
+## Delete
+
+- Re-check in use: `lsof +D <path>` on small folders; for big trees, `lsof -a -d cwd` plus a `grep` of `ps -axo command` for the path and its project.
+- R rows: give the user the exact `sudo` command to paste into Terminal.app. The `!` prefix can't answer a password prompt.
+- `rm -rf` can stop partway through a tree without write permission. Run `chmod -R u+w` and finish, or report the folder as still there.
+- Measure free space with `df` on `/System/Volumes/Data`, not `/`, which is a sealed system snapshot.
+
+## Traps the scan flags
+
+- **Simulator runtimes an Xcode update dropped from the asset catalogue** (`/System/Library/AssetsV2/*/…xml`). Deleting one with `simctl` or Xcode unlists it, but its `.asset` folder stays and System Integrity Protection blocks `sudo rm`. Only Recovery mode frees it. Say so before deleting such a runtime.
+- **Browser profiles in `~/Library/Caches`** (Playwright MCP profiles and the like) hold logins. Only `Cache`, `Code Cache`, `GPUCache` and `GrShaderCache` inside a closed profile may go.
+- **pnpm stores** are hardlinked into projects: `pnpm store prune`, never `rm`.
+- **`~/.cache`** mixes caches with app data. Judge each subfolder.
+- **Installers**: a `.dmg` or `.pkg` can go once the app is in /Applications.
+- **Swap** shares the disk and returns when apps close.
+- **Privacy**: the map's `.html` and `.stacks` files list every folder name in the home folder. Don't attach them anywhere.

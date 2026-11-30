@@ -1,0 +1,207 @@
+# Runs scan.ps1 against a fake profile: checks the table, what it holds back and why,
+# and that it deletes nothing. Windows; run.sh covers macOS.
+# Usage: powershell -NoProfile -ExecutionPolicy Bypass -File tests\run.ps1
+$ErrorActionPreference = 'Continue'
+$scan = Join-Path $PSScriptRoot '..\skills\storage-reclaim\scripts\scan.ps1'
+$script:fail = 0
+function Check([string]$name, [bool]$ok) { if ($ok) { "ok   $name" } else { "FAIL $name"; $script:fail = 1 } }
+
+if (-not (Get-Command git -ErrorAction SilentlyContinue)) { 'git not installed, skipping'; exit 0 }
+
+$fake = Join-Path ([IO.Path]::GetTempPath()) ("sr-test-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory -Path $fake | Out-Null
+$fake = (Resolve-Path -LiteralPath $fake).ProviderPath
+$pids = @()
+
+$old = (Get-Date).AddDays(-30)
+$env:GIT_AUTHOR_DATE = $old.ToString('yyyy-MM-ddTHH:mm:ss'); $env:GIT_COMMITTER_DATE = $env:GIT_AUTHOR_DATE
+function G { & git -c user.email=t@example.com -c user.name=t -c init.defaultBranch=main -c advice.detachedHead=false -c core.autocrlf=false @args 2>&1 | Out-Null }
+function MB([string]$path, [int]$mb) {
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $path) | Out-Null
+    $fs = [IO.File]::Create($path); $fs.SetLength([long]$mb * 1MB); $fs.Close()
+}
+function Txt([string]$path, [string]$text) { New-Item -ItemType Directory -Force -Path (Split-Path -Parent $path) | Out-Null; [IO.File]::WriteAllText($path, $text) }
+function NodeProject([string]$dir) {   # a committed package.json with ignored node_modules and .next
+    Txt "$dir\package.json" '{}'
+    Txt "$dir\.gitignore" "node_modules/`n.next/`n.env`n"
+    G -C $dir init -q; G -C $dir add .; G -C $dir commit -qm init
+    MB "$dir\node_modules\pkg\index.js" 2
+    MB "$dir\.next\cache\x" 1
+}
+
+$U = "$fake\home"; $A = "$U\AppData\Roaming"; $L = "$U\AppData\Local"; $D = "$U\Documents"
+New-Item -ItemType Directory -Force -Path $A, $L, "$L\Temp", $D, "$U\Downloads" | Out-Null
+
+NodeProject "$D\idle-app"
+NodeProject "$D\busy-app"
+NodeProject "$D\locked-app"; Txt "$D\locked-app\.locks\session-a" 'held'
+Txt "$D\proj-worktrees\feat\package.json" '{}'; MB "$D\proj-worktrees\feat\node_modules\a\b" 1
+# A dist\ that git tracks is content, not build output.
+Txt "$D\tracked-dist\package.json" '{}'; Txt "$D\tracked-dist\dist\app.js" 'keep'
+G -C "$D\tracked-dist" init -q; G -C "$D\tracked-dist" add .; G -C "$D\tracked-dist" commit -qm init
+# Outside git, a dist\ may be the only copy.
+Txt "$D\thesis\requirements.txt" 'x'; Txt "$D\thesis\dist\paper.pdf" 'draft'
+# A .venv holding an editable git checkout with an uncommitted edit.
+Txt "$D\pyproj\requirements.txt" 'x'; Txt "$D\pyproj\.gitignore" ".venv/`n"; G -C "$D\pyproj" init -q; G -C "$D\pyproj" add .; G -C "$D\pyproj" commit -qm i
+Txt "$D\pyproj\.venv\src\mylib\lib.py" 'v1'; G -C "$D\pyproj\.venv\src\mylib" init -q; G -C "$D\pyproj\.venv\src\mylib" add .; G -C "$D\pyproj\.venv\src\mylib" commit -qm i
+Add-Content -LiteralPath "$D\pyproj\.venv\src\mylib\lib.py" 'edit'
+# A dev server started from a parent folder with a relative path argument.
+NodeProject "$D\ws\app1"; Txt "$D\ws\app1\server.py" 'import time'
+# pnpm-style: node_modules holding a junction to a big store outside it. Size and delete stay on this side.
+NodeProject "$D\linked"; MB "$fake\store\pkg\blob" 50
+cmd /c mklink /J "$D\linked\node_modules\pkg-link" "$fake\store\pkg" | Out-Null
+# Never entered: a project inside a never-touch folder and one inside a sync folder.
+NodeProject "$D\private\secret-app"
+NodeProject "$U\Nextcloud\synced-app"
+Txt "$A\Nextcloud\nextcloud.cfg" "[Accounts]`n0\Folders\1\localPath=$($U -replace '\\', '/')/Nextcloud/`n"
+
+# A repo with an origin and worktrees: merged and clean, locked, and one whose .env differs.
+G init -q --bare "$fake\remotes\origin.git"
+NodeProject "$D\repo"
+Txt "$D\repo\.env" 'A=1'
+G -C "$D\repo" remote add origin "$fake\remotes\origin.git"
+G -C "$D\repo" push -q origin main
+foreach ($b in 'merged', 'envdiff') { G -C "$D\repo" worktree add -q "$D\repo-wt\$b" -b $b }
+G -C "$D\repo-wt\merged" commit -q --allow-empty -m work
+G -C "$D\repo" merge -q --ff-only merged; G -C "$D\repo" push -q origin main
+MB "$D\repo-wt\merged\node_modules\x" 1
+Copy-Item -LiteralPath "$D\repo\.env" "$D\repo-wt\merged\.env"
+G -C "$D\repo-wt\envdiff" push -q origin envdiff; Txt "$D\repo-wt\envdiff\.env" 'A=2'
+G -C "$D\repo" worktree add -q "$D\repo-wt\locked" -b locked; G -C "$D\repo" push -q origin locked
+G -C "$D\repo" worktree lock --reason "agent running" "$D\repo-wt\locked"
+
+# Caches next to things that are not caches.
+MB "$L\ms-playwright\chromium-1200\chrome.exe" 2
+Txt "$L\ms-playwright\mcp-chrome-profile\Default\Network\Cookies" 's'
+MB "$L\Google\Chrome\User Data\Default\Cache\Cache_Data\data_1" 3
+Txt "$L\Google\Chrome\User Data\Default\Network\Cookies" 's'
+MB "$L\npm-cache\_cacache\content-v2\x" 2
+MB "$L\keepme-updater\blob" 2
+MB "$L\foo-updater\installer.exe" 2
+MB "$A\Nextcloud\Nextcloud-1.0.0-x64.msi" 2
+MB "$A\Code\CachedExtensionVSIXs\ext.vsix" 2
+MB "$L\Temp\old-thing\x" 1
+# An editor extension downgraded on purpose: extensions.json names the older one.
+$E = "$U\.vscode\extensions"; MB "$E\pub.ext-1.0.0\a" 1; MB "$E\pub.ext-2.0.0\a" 1
+Txt "$E\extensions.json" '[{"identifier":{"id":"pub.ext"},"relativeLocation":"pub.ext-1.0.0"}]'
+# An archive that may be the only copy, and a "photo" far too big for one.
+MB "$U\Downloads\photos.zip" 101
+MB "$U\Downloads\IMG_0001.jpg" 3
+
+# Everything old enough to count as idle.
+Get-ChildItem -LiteralPath $fake -Recurse -Force -ErrorAction SilentlyContinue | Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } | ForEach-Object { try { $_.LastWriteTime = $old } catch { } }
+MB "$A\Nextcloud\Nextcloud-2.0.0-x64.msi" 2   # this week's: may be mid-install
+
+$conf = "$U\.config\storage-reclaim"; New-Item -ItemType Directory -Force -Path $conf | Out-Null
+[IO.File]::WriteAllLines("$conf\never-touch.txt", @("~\AppData\Local\keepme-updater`tthe user said keep", "~\Documents\private`toff limits"))
+[IO.File]::WriteAllLines("$conf\decisions.tsv", @("date`tpath`tdecision`trecheck`tnote", "2026-01-01`t~\AppData\Local\foo-updater`tkeep`t2999-01-01`ttest"))
+
+# A process sitting in busy-app's root, and one named on a command line from the parent folder.
+$pids += (Start-Process powershell -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 300' -WorkingDirectory "$D\busy-app" -WindowStyle Hidden -PassThru).Id
+$pids += (Start-Process cmd -ArgumentList '/c', 'ping -n 300 127.0.0.1 >nul & rem app1\server.py' -WorkingDirectory "$D\ws" -WindowStyle Hidden -PassThru).Id
+Start-Sleep -Milliseconds 800
+
+# Files only: folder timestamps move on their own. PowerShell writes its module cache and a policy
+# test file under the (fake) LOCALAPPDATA and TEMP; those are the shell, not the scan.
+function Snapshot { Get-ChildItem -LiteralPath $fake -Recurse -Force -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notlike "$U\.config*" -and $_.FullName -notlike "$L\Microsoft\Windows\*" -and $_.Name -notlike '__PSScriptPolicyTest*' } | ForEach-Object { "$($_.FullName)|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" } | Sort-Object }
+$before = Snapshot
+
+function Run([hashtable]$extra) {
+    $save = @{}
+    $vars = @{ USERPROFILE = $U; APPDATA = $A; LOCALAPPDATA = $L; TEMP = "$L\Temp"; TMP = "$L\Temp"; XDG_CONFIG_HOME = $null; CLAUDE_CONFIG_DIR = $null; CODEX_HOME = $null
+               OneDrive = $null; OneDriveCommercial = $null; OneDriveConsumer = $null; PLAYWRIGHT_BROWSERS_PATH = $null; npm_config_cache = "$L\npm-cache"; PIP_CACHE_DIR = $null
+               STORAGE_RECLAIM_MIN_MB = '0'; STORAGE_RECLAIM_ROWS = '60'; STORAGE_RECLAIM_ODD_MB = '1'; STORAGE_RECLAIM_PROJECT_ROOTS = $D
+               STORAGE_RECLAIM_LOCK_DIR = '.locks'; STORAGE_RECLAIM_WORKTREE_SUFFIX = '-worktrees'; STORAGE_RECLAIM_METADATA_ONLY = $null }
+    if ($extra) { foreach ($k in $extra.Keys) { $vars[$k] = $extra[$k] } }
+    foreach ($k in $vars.Keys) { $save[$k] = [Environment]::GetEnvironmentVariable($k); [Environment]::SetEnvironmentVariable($k, $vars[$k]) }
+    $o = (& powershell -NoProfile -File $scan 2>&1 | Out-String)   # inherits the caller's execution policy
+    $script:status = $LASTEXITCODE
+    foreach ($k in $save.Keys) { [Environment]::SetEnvironmentVariable($k, $save[$k]) }
+    return $o
+}
+$out = Run @{}
+$after = Snapshot
+
+$table = ($out -split "`r?`n" | ForEach-Object -Begin { $on = $false } -Process { if ($_ -like 'QUICK WINS*') { $on = $true }; if ($on) { $_ }; if ($_ -like 'back:*') { $on = $false } }) -join "`n"
+function Row([string]$t) { ($table -split "`n") | Where-Object { $_.Contains($t) } | Select-Object -First 1 }
+function IdOf([string]$t) { $r = Row $t; if ($r) { ($r -split '\s+')[0] } }
+$rec = if ($out -match 'rec = ([QR0-9 ]+) ') { " $($matches[1].Trim()) " } else { '' }
+function Has([string]$t) { return $out.Contains($t) }
+
+Check 'exits 0' ($status -eq 0)
+Check 'starts with the QUICK WINS line' ($out.TrimStart().StartsWith('QUICK WINS'))
+Check 'prints the back legend' (Has 'back: none = junk')
+Check 'prints a rec line' (Has 'rec = Q')
+foreach ($sec in 'WORKTREES', 'PROJECTS', 'SYSTEM SIDE', 'LEFTOVERS', 'DRAINS', 'NEEDS A LOOK', 'HELD BACK', 'ACTIONS') { Check "prints section: $sec" (Has "=== $sec") }
+Check 'no PowerShell errors' (-not ($out -match 'Exception|is not recognized|ParserError'))
+
+$i = IdOf 'idle-app'
+Check 'idle project gets a rebuild row' ([bool]$i)
+Check 'idle row names node_modules and .next' ((Row 'idle-app') -match 'node_modules, \.next')
+Check 'idle project is in rec' ($i -and $rec.Contains(" $i "))
+Check 'busy project (process cwd at its root) gets no row' (-not (IdOf 'busy-app'))
+Check 'busy node_modules listed under HELD BACK' (Has '~\Documents\busy-app\node_modules  [in use]')
+Check 'app started from the parent folder with a path argument is in use' (-not (IdOf 'ws\app1'))
+Check 'a dist\ git tracks is not proposed' (-not (IdOf 'tracked-dist'))
+Check 'dist\ outside git is not proposed' (-not (IdOf 'thesis'))
+Check 'a project holding a lock file is not proposed' (-not (IdOf 'locked-app'))
+Check 'lock_dir hold is named' (Has 'locked-app\node_modules  [locked]')
+Check 'worktree_suffix folders are not proposed' (-not (IdOf 'proj-worktrees'))
+Check 'a .venv holding a git checkout is not proposed' (-not (IdOf 'pyproj'))
+Check 'the git checkout hold is named' (Has 'pyproj\.venv  [holds a git checkout]')
+Check 'a never-touch folder is never entered, not even listed' (-not (Has 'secret-app'))
+Check 'a sync folder is never entered' (-not (Has 'synced-app'))
+Check 'the sync folder is named' (Has 'sync folders, never proposed')
+
+$w = IdOf 'worktree ~\Documents\repo-wt\merged'
+Check 'merged clean worktree gets a git row' ([bool]$w)
+Check 'worktree row is labelled git' ((Row 'repo-wt\merged') -match ' git ')
+Check 'worktree action is git worktree remove' (Has "git -C '$D\repo' worktree remove '$D\repo-wt\merged'")
+Check 'worktree whose .env differs is not proposed' (-not (IdOf 'repo-wt\envdiff'))
+Check 'envdiff shows 1 local-only file' ($out -match [regex]::Escape('repo-wt\envdiff  [envdiff, 0 dirty') + '.*local-only files: 1\]')
+Check 'locked worktree is not proposed' (-not (IdOf 'repo-wt\locked'))
+Check 'locked worktree shows its reason' (Has 'LOCKED (agent running)')
+
+$lk = Row 'linked:'
+Check 'a junction inside node_modules is not counted (50 MB store outside)' ($lk -and $lk -match '\s0\.0\s')
+Check 'folders are deleted with rd, which removes a junction and not its target' ($out -match [regex]::Escape("cmd /c rd /s /q `"\\?\$D\linked\node_modules`""))
+Check 'no action uses Remove-Item -Recurse on a folder' (-not ($out -match "Remove-Item -LiteralPath '[^']*' -Recurse"))
+
+Check 'playwright browser builds get a row' ([bool](IdOf 'ms-playwright: 1 browser build'))
+Check 'the MCP login profile is never in an action' (-not (Has 'mcp-chrome-profile"'))
+Check 'browser caches get a row' ([bool](IdOf 'Chrome caches'))
+Check 'browser cookies are never in an action' (-not ($out -match 'Network\\Cookies'))
+Check 'npm cache gets a regrows row' ([bool](IdOf '_cacache'))
+Check 'never-touch path is not proposed' (-not ($out -match 'rd /s /q "[^"]*keepme-updater'))
+Check 'never-touch hold is named' (Has 'keepme-updater  [never-touch]')
+Check 'a keep decision before its recheck is not proposed' (-not (Has 'foo-updater)'))
+Check 'an old Nextcloud installer gets a row' ([bool](IdOf '1 old Nextcloud installer'))
+Check "this week's Nextcloud installer is left alone" (-not (Has 'Nextcloud-2.0.0'))
+Check 'editor installers get a row' ([bool](IdOf 'Code: extension installers'))
+Check 'old temp items get a row' ([bool](IdOf 'untouched 7+ d'))
+Check 'the extension version not in use is proposed' (Has "$E\pub.ext-2.0.0")
+Check 'the active (older) extension version is kept' (-not (Has "$E\pub.ext-1.0.0"))
+Check 'an archive never gets an ID' (-not (IdOf 'photos.zip'))
+Check 'an oversized photo is flagged, never an ID' ((Has 'IMG_0001.jpg  [too big for its type') -and -not (IdOf 'IMG_0001'))
+Check 'needs a look counts both' (Has 'needs a look: 2 files')
+Check 'prints the survey-only footer' (Has 'nothing deleted')
+Check 'fake profile unchanged outside the keep-lists (nothing deleted)' (($before -join "`n") -eq ($after -join "`n"))
+
+# metadata_only: proving the worktree's .env matches means reading it, so the worktree is held.
+$out = Run @{ STORAGE_RECLAIM_METADATA_ONLY = 'true' }
+$table = ($out -split "`r?`n" | ForEach-Object -Begin { $on = $false } -Process { if ($_ -like 'QUICK WINS*') { $on = $true }; if ($on) { $_ }; if ($_ -like 'back:*') { $on = $false } }) -join "`n"
+Check 'metadata_only says so' (Has 'metadata_only: no file is read or hashed')
+Check 'metadata_only holds a worktree it cannot compare' (-not (IdOf 'worktree ~\Documents\repo-wt\merged'))
+
+# First run without keep-lists copies the templates.
+Remove-Item -LiteralPath $conf -Recurse -Force
+$null = Run @{}
+Check 'first run copies the keep-list templates' ((Test-Path -LiteralPath "$conf\never-touch.txt") -and (Test-Path -LiteralPath "$conf\decisions.tsv"))
+Check 'never-touch template holds comments only' (-not (Get-Content -LiteralPath "$conf\never-touch.txt" | Where-Object { $_ -and -not $_.StartsWith('#') }))
+
+foreach ($p in $pids) { & taskkill /PID $p /T /F 2>&1 | Out-Null }
+Remove-Item Env:GIT_AUTHOR_DATE, Env:GIT_COMMITTER_DATE -ErrorAction SilentlyContinue
+cmd /c rd /s /q "\\?\$fake"
+
+if ($script:fail -eq 0) { 'all passed' } else { 'failures' }
+exit $script:fail
