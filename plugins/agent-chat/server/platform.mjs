@@ -20,6 +20,17 @@ export function fsyncDir(dir) {
   try { fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
 }
 
+// The Claude profiles agent-chat installs into, as folder names under the home. A new profile is
+// added here. A machine that lacks one of them skips it (presentProfiles).
+export const CLAUDE_PROFILES = ['.claude-dimo', '.claude-2', '.claude-3']
+// The profile folders that exist. A folder that exists but lacks the file a step needs still fails
+// at that step; no folder at all is an error here.
+export function presentProfiles(homes, exists = fs.existsSync) {
+  const present = homes.filter(home => exists(home))
+  if (!present.length) throw Error(`No Claude profile folder found: ${homes.join(', ')}`)
+  return present
+}
+
 // Claude's messaging endpoint on Windows, one per claude.exe (relay 039). Agent-chat never
 // connects to it there (Windows wakes through the hook), so only its shape is checked.
 export const WINDOWS_CLAUDE_ENDPOINT = /^\\\\\.\\pipe\\LOCAL\\cc-msg-[0-9a-f]{32}$/i
