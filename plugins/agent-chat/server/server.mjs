@@ -101,7 +101,9 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
   }
   currentSync()
   const sharedError = text => Object.assign(new Error(text), { code: 'CHAT_SHARED' })
-  const hubDown = error => sharedError(`The agent-chat hub is unreachable or refused (${String(error?.message ?? error).slice(0, 120)}). Local rooms still work, and posts to shared rooms wait in this machine's outbox.`)
+  const hubDown = (error, outcome) => sharedError(`The agent-chat hub is unreachable or refused (${String(error?.message ?? error).slice(0, 120)}). ${outcome} Local rooms still work.`)
+  const offline = error => error?.unreachable === true || error?.name === 'AbortError'
+  const pendingNote = (room, agent) => `The hub is unreachable: ${agent} is joined in ${room} on this machine, and the name is reserved and posts sent once the hub is back. If another device took the name meanwhile, this join is undone and the posts are not sent.`
   const sharedProject = async () => {
     const sync = currentSync()
     if (!sync) throw sharedError('Shared rooms need this machine paired with an agent-chat hub (node device.mjs pair <invite code>) and the agent-chat daemon.')
@@ -110,7 +112,10 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
     return project
   }
   // A name joined in a shared room is held on the hub for this device; another device's session
-  // already holding it means this join is undone. With the hub down the join is refused too.
+  // already holding it means this join is undone. With the hub unreachable the join stays here and
+  // returns 'pending': the sync engine reserves joined rows once the hub answers, then sends the
+  // posts that waited for the name. A name another device held when this one last heard from the
+  // hub is refused at once.
   const holdSharedName = async (room, member) => {
     const shared = member && store.sharedRoom(room)
     if (!shared) return
@@ -118,11 +123,14 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
       const project = await sharedProject()
       await currentSync().reserve(project, room, { alias: member.agent, participant: String(member.participant_id ?? ''), joined: true, runtime: member.session?.runtime ?? '' })
     } catch (error) {
+      const known = offline(error) && store.remoteMembers(room).find(row => row.joined && row.alias.toLowerCase() === member.agent.toLowerCase())
+      if (offline(error) && !known) return 'pending'
+      if (known) error = Object.assign(new Error('name held'), { status: 409, body: { holder: known.device_name ?? known.device } })
       try { store.leave({ room, agent: member.agent, sessionId: member.session.id, participantId: member.participant_id }) } catch {}
       for (const [bindingKey, value] of [...bindings]) if (JSON.parse(bindingKey)[0] === room && value.participantId === member.participant_id) bindings.delete(bindingKey)
       if (error.code === 'CHAT_SHARED') throw error
       if (error.status === 409) throw sharedError(`The name ${member.agent} is held in shared room ${room} by a session on ${error.body?.holder ?? 'another device'}; join under another name.`)
-      throw hubDown(error)
+      throw hubDown(error, 'Nothing was joined, sent or queued for this shared room; retry once the hub is back.')
     }
   }
   // Rows for sessions on other devices: the sender's outlook from that device's last poll.
@@ -379,7 +387,12 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
     if (!sessionId) throw new Error(NOT_JOINED)
     let member
     try { member = store.assertMember(room, agent, sessionId,id) }
-    catch (error) { if (allowDamagedState && error.code === 'CHAT_STATE_DAMAGED') return {room,agent,sessionId}; throw error }
+    catch (error) {
+      if (allowDamagedState && error.code === 'CHAT_STATE_DAMAGED') return {room,agent,sessionId}
+      const taken = error.code !== 'CHAT_STATE_DAMAGED' && store.memberships().find(row => row.room === room && row.participant_id === id && !row.joined && row.name_taken)?.name_taken
+      if (taken) throw sharedError(`While the hub was down, a session on ${taken.holder} took the name ${agent} in shared room ${room}, so this tab left the room at ${taken.at}. Posts it made there in that time were not sent (they are in this machine's sync/failed folder). Join under another name to continue.`)
+      throw error
+    }
     if ((member.session.runtime === 'manual' && member.session.connectionId !== connectionId) ||
         (nativeSession && (member.session.runtime !== nativeSession.runtime || member.session.profileHome !== nativeSession.profileHome))) throw new Error('session is not joined as this agent')
     return { room, agent:member.agent, sessionId, participantId:member.participant_id }
@@ -587,7 +600,7 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
           if (store.listRooms().some(row => row.room?.toLowerCase() === room.toLowerCase())) throw new Error('room already exists')
           const project = await sharedProject()
           try { await currentSync().createRoom(project, room, plain.title.trim()) }
-          catch (error) { if (error.status === 409) throw sharedError(`A shared room named ${room} already exists in this project; join it instead.`); throw hubDown(error) }
+          catch (error) { if (error.status === 409) throw sharedError(`A shared room named ${room} already exists in this project; join it instead.`); throw hubDown(error, 'Nothing was created; retry once the hub is back.') }
           return { room, title: plain.title.trim(), shared: true }
         }
         case 'list_rooms': return store.listRooms()
@@ -605,9 +618,10 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
           await checkCodexProfile()
           const { member, naming } = chosenJoin({ ...args, session: boundSession }, boundSession, args.agent, nativeSession ? args.room : undefined)
           bind(args.room, member, args.agent)
-          await holdSharedName(args.room, member)
+          const hold = await holdSharedName(args.room, member)
           const delivery = await controller.dispatch(args.room)
-          return { room: args.room, agent: member.agent, ...naming, participant_id:member.participant_id, owner_since:member.owner_since, after_cursor: member.after_cursor, delivery: deliveryView(delivery) }
+          return { room: args.room, agent: member.agent, ...naming, participant_id:member.participant_id, owner_since:member.owner_since, after_cursor: member.after_cursor, delivery: deliveryView(delivery),
+            ...(hold === 'pending' ? { hub_note: pendingNote(args.room, member.agent) } : {}) }
         }
         case 'rename_session': {
           if ((args.room === undefined) !== (args.agent === undefined)) throw new Error('invalid rename_session target; pass room and agent together or neither')
@@ -641,9 +655,10 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
             if (holds.includes('unknown')) throw new Error('Native Claude session check timed out; retry')
             const joined = chosenJoin({ room: args.room }, nativeSession, args.from, args.title || args.room)
             bind(args.room, joined.member, args.from)
-            await holdSharedName(args.room, joined.member)
-            // The post result's note belongs to delivery, so the naming note has its own key.
-            naming = { ...(joined.naming.requested ? { requested: joined.naming.requested } : {}), ...(joined.naming.note ? { name_note: joined.naming.note } : {}) }
+            const hold = await holdSharedName(args.room, joined.member)
+            // The post result's note belongs to delivery, so the naming and hub notes have their own keys.
+            naming = { ...(joined.naming.requested ? { requested: joined.naming.requested } : {}), ...(joined.naming.note ? { name_note: joined.naming.note } : {}),
+              ...(hold === 'pending' ? { hub_note: pendingNote(args.room, joined.member.agent) } : {}) }
           }
           const bound = identity(args.room, args.from)
           if (earlier && !naming.name_note) naming = { ...naming, name_note: `kept ${bound.agent}; ${args.from} is an earlier name of this session` }

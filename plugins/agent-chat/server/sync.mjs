@@ -144,7 +144,10 @@ export function createSync({ stateRoot, chatRoot, now = Date.now, retryMs = 30_0
           const held = mine.get(keyOf)
           if (held && held.alias === want.alias && held.participant === want.participant && held.joined === want.joined && held.runtime === want.runtime) continue
           try { await reserve(project, shared.room, want) }
-          catch (error) { memberRefused(error, shared.room, row.agent) }
+          catch (error) {
+            memberRefused(error, shared.room, row.agent)
+            if (error.status === 409 && want.joined) nameTaken(project, store, shared.room, want, error.body?.holder ?? 'another device')
+          }
         }
         for (const [keyOf, held] of mine) if (keyOf.startsWith(`${project}\0${shared.room}\0`) && !seen.has(keyOf)) {
           try { await request('POST', '/v1/members', { project, room: shared.room, alias: held.alias, release: true }); mine.delete(keyOf) }
@@ -161,6 +164,22 @@ export function createSync({ stateRoot, chatRoot, now = Date.now, retryMs = 30_0
     if (error.unreachable || error.name === 'AbortError') throw error
     const line = `member ${room}/${alias} refused: ${error.body?.holder ? `held on ${error.body.holder}` : String(error.message).slice(0, 120)}`
     if (!refusedOnce.has(line)) { refusedOnce.add(line); audit(line) }
+  }
+  // A name joined here while the hub was down that another device holds: the local row leaves,
+  // with the reason kept for the session's next call, and the posts it made under that name go to
+  // failed/ now, not after 7 days of refusals.
+  const nameTaken = (project, store, room, want, holder) => {
+    const left = store.nameTaken({ room, agent: want.alias, participantId: want.participant, holder })
+    if (!left) return
+    audit(`member ${room}/${want.alias} left: the name is held on ${holder}`)
+    let names = []
+    try { names = fs.readdirSync(files.outbox).filter(name => name.endsWith('.json')) } catch {}
+    for (const name of names) {
+      let envelope = null
+      try { envelope = readJson(path.join(files.outbox, name), null) } catch { continue }
+      if (envelope?.project === project && envelope.room === room && String(envelope.from).toLowerCase() === want.alias.toLowerCase() && String(envelope.participant ?? '') === want.participant)
+        giveUp(name, envelope.id, `the name ${want.alias} is held on ${holder}`)
+    }
   }
   const reserve = async (project, room, member) => {
     const answer = await request('POST', '/v1/members', { project, room, ...member })

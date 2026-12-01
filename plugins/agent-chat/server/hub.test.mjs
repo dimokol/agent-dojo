@@ -192,6 +192,47 @@ test('posts wait in the outbox while the hub is down and arrive once after it re
   assert.equal(pc.store.history({ room: 'bridge' }).filter(r => r.message === 'while asleep').length, 1)
 })
 
+test('a join made while the hub is down stays, its post waits in the outbox, and both reach the hub once it is back', { timeout: 40_000 }, async t => {
+  const w = await world(t)
+  const { mac, pc } = w.devices
+  await mac.service.call('create_room', { room: 'bridge', title: 'Bridge', shared: true })
+  await until(() => pc.store.sharedRoom('bridge'), 'the room on the pc')
+  await join(mac, 'alice')
+  await w.stopHub()
+  await until(() => pc.sync.hubDown, 'the pc noticing the hub is gone')
+  const joined = await join(pc, 'NightRunners')
+  assert.match(joined.hub_note, /hub is unreachable/)
+  await pc.service.call('post', { room: 'bridge', from: 'NightRunners', to: 'alice', message: 'posted while the hub slept' })
+  assert.equal(outbox(pc).length, 1)
+  await w.restartHub()
+  await until(() => mac.store.remoteMembers('bridge').some(row => row.alias === 'NightRunners' && row.device_name === 'pc' && row.joined), 'the name reserved for the pc', 20_000)
+  await until(() => mac.transport.some(frame => frame.agent === 'alice' && frame.texts.includes('posted while the hub slept')), 'the post on the mac', 20_000)
+  await until(() => !outbox(pc).length, 'pc outbox emptied')
+})
+
+test('a name taken on another device while the hub was down: the local join leaves, its posts go to failed/, and the next call says why', { timeout: 40_000 }, async t => {
+  const w = await world(t)
+  const { mac, pc } = w.devices
+  await mac.service.call('create_room', { room: 'bridge', title: 'Bridge', shared: true })
+  await until(() => pc.store.sharedRoom('bridge'), 'the room on the pc')
+  await w.stopHub()
+  await until(() => pc.sync.hubDown, 'the pc noticing the hub is gone')
+  await join(pc, 'alice')
+  await pc.service.call('post', { room: 'bridge', from: 'alice', message: 'lost to the race', fyi: true })
+  assert.equal(outbox(pc).length, 1)
+  // The pc's engine stays off until the mac has taken the name on the hub.
+  await pc.sync.stop()
+  await w.restartHub()
+  await join(mac, 'alice')
+  const again = w.own(createSync({ stateRoot: pc.stateRoot, chatRoot: pc.chatRoot, drainWaitS: 1, retryMs: 100 }))
+  again.start(); await again.addProject(pc.store.projectRoot, pc.store)
+  await until(() => pc.store.memberships().some(row => row.room === 'bridge' && row.agent === 'alice' && !row.joined && row.name_taken?.holder === 'mac'), 'the pc join undone', 20_000)
+  assert.equal(outbox(pc).length, 0)
+  assert.equal(fs.readdirSync(path.join(pc.stateRoot, 'sync', 'failed')).length, 1)
+  await assert.rejects(pc.service.call('post', { room: 'bridge', from: 'alice', message: 'again', fyi: true }), /a session on mac took the name alice in shared room bridge/)
+  assert.ok(!mac.store.history({ room: 'bridge' }).some(row => row.message === 'lost to the race'))
+})
+
 test('red check: without the receiving engine nothing crosses, and a shared room needs a pairing', { timeout: 20_000 }, async t => {
   const w = await world(t)
   const { mac, pc } = w.devices
