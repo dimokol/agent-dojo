@@ -83,11 +83,11 @@ test('ac203 B: a Codex recipient reads queued, with no error stored', async t =>
   assert.match(posted.note, /reply wakes you/i)
 })
 
-test('ac203 C: a name never in the room is held / not_in_room, and no note is given', async t => {
+test('ac203 C: a name never in the project is held / not_yet_in_project, and no note is given', async t => {
   const f = fixture(t); await setup(f)
   const posted = await post(f, 'hi', 'Ghost')
   const r = row(posted, 'Ghost')
-  assert.equal(r.state, 'held'); assert.equal(r.reason, 'not_in_room')
+  assert.equal(r.state, 'held'); assert.equal(r.reason, 'not_yet_in_project')
   assert.equal('note' in posted, false, 'nothing was rung or queued')
 })
 

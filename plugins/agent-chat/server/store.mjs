@@ -633,6 +633,19 @@ export function createStore({ root: givenRoot, projectRoot, stateRoot = path.joi
     sentStatus({ room, agent, sessionId, participantId }) {
       return transact(state => sentReport(state, room, requireMember(state, room, agent, sessionId, participantId).participant_id, records))
     },
+    hasRoom(room) { identifier(room, 'room'); return roomExists(room) },
+    // Whether this name was ever used in this project: owned now or before (nameOwners keeps
+    // retired names), a row in any room here (sessions on other devices included), or a sender in
+    // a log. The logs are read only when nothing else knows the name.
+    nameKnown(name) {
+      identifier(name, 'agent')
+      const wanted = name.toLowerCase()
+      if (!present()) return false
+      return transact(state => Object.hasOwn(state.nameOwners ?? {}, wanted) ||
+        Object.values(state.rooms).some(rs => [...Object.values(rs.members ?? {}), ...Object.values(rs.retired_members ?? {})].some(row => row.agent.toLowerCase() === wanted) ||
+          Object.values(rs.remote_members ?? {}).some(row => String(row.alias).toLowerCase() === wanted)) ||
+        fs.readdirSync(roomsDir).some(room => logOrNull(room)?.some(message => String(message.from).toLowerCase() === wanted)))
+    },
     // The current name of whoever owns `name` now: a renamed session for its reserved old name.
     ownerName(name) { identifier(name, 'agent'); return transact(state => owner(state, name)?.name ?? null) },
     // 'closed' or 'not_in_room', for direct mail to a name that is not joined in the room.

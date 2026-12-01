@@ -1,0 +1,54 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { projectStateKey, readJson } from './store-files.mjs'
+
+// Rooms are per project. On 2026-11-30 a worker in one repository joined pc-desk, which only
+// existed in another, so the join made a new empty room there and its mail to that room's
+// members was held forever as "not_in_room". These read-only lookups let join and post say
+// where a room or a name really lives. They read other projects' room.json and state.json and
+// never their messages, and anything unreadable is skipped: a hint must never fail a call.
+function projects({ root, stateRoot, current }) {
+  let names
+  try { names = fs.readdirSync(root, { withFileTypes: true }) } catch { return [] }
+  return names.filter(entry => entry.isDirectory() && entry.name !== current).flatMap(entry => {
+    const dir = path.join(root, entry.name)
+    try {
+      const owner = readJson(path.join(dir, 'project.json'), null)?.project_root
+      if (typeof owner !== 'string') return []
+      const state = () => {
+        try { return readJson(path.join(stateRoot, 'projects', projectStateKey(root, owner), 'state.json'), null) } catch { return null }
+      }
+      return [{ project: entry.name, dir, state }]
+    } catch { return [] }
+  })
+}
+
+const lower = value => String(value).toLowerCase()
+const joinedCount = rs => Object.values(rs?.members ?? {}).filter(row => row.joined).length +
+  Object.values(rs?.remote_members ?? {}).filter(row => row.joined).length
+
+// Other projects with a room of this name (any case), each with how many members are joined now.
+export function roomElsewhere({ root, stateRoot, current, room }) {
+  return projects({ root, stateRoot, current }).flatMap(({ project, dir, state }) => {
+    let names
+    try { names = fs.readdirSync(path.join(dir, 'rooms')) } catch { return [] }
+    const match = names.find(name => lower(name) === lower(room))
+    if (!match) return []
+    try { if (!readJson(path.join(dir, 'rooms', match, 'room.json'), null)) return [] } catch { return [] }
+    return [{ project, room: match, members: joinedCount(state()?.rooms?.[match]) }]
+  })
+}
+
+// Rooms in other projects where this name is a member, joined first. Local rows and rows for
+// sessions on other devices (shared rooms) both count.
+export function nameElsewhere({ root, stateRoot, current, name }) {
+  const wanted = lower(name)
+  const rows = projects({ root, stateRoot, current }).flatMap(({ project, state }) =>
+    Object.entries(state()?.rooms ?? {}).flatMap(([room, rs]) => {
+      const local = Object.values(rs.members ?? {}).filter(row => lower(row.agent) === wanted)
+      const remote = Object.values(rs.remote_members ?? {}).filter(row => lower(row.alias) === wanted)
+      const all = [...local, ...remote]
+      return all.length ? [{ project, room, joined: all.some(row => row.joined) }] : []
+    }))
+  return rows.sort((a, b) => Number(b.joined) - Number(a.joined))
+}

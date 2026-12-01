@@ -20,6 +20,7 @@ import { isVerifiedVersion, sessionClaudeVersion, versionCheckOff } from './clau
 import { shownInInbox, transcriptOf } from './transcript-receipts.mjs'
 import { clearRing, defaultWakeDir, sweepWakeFiles, wakeMode } from './wake-ring.mjs'
 import { syncFor } from './sync.mjs'
+import { roomElsewhere, nameElsewhere } from './other-projects.mjs'
 export { projectRoot } from './project-scope.mjs'
 const { createStore, defaultChatRoot } = await import('./store.mjs')
 const { identifier, unsafeFolderLine } = await import('./store-files.mjs')
@@ -132,6 +133,36 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
       if (error.status === 409) throw sharedError(`The name ${member.agent} is held in shared room ${room} by a session on ${error.body?.holder ?? 'another device'}; join under another name.`)
       throw hubDown(error, 'Nothing was joined, sent or queued for this shared room; retry once the hub is back.')
     }
+  }
+  // Rooms are per project, and a join under a name that only exists in another project makes a
+  // new empty room here (2026-11-30: a worker reported to nobody for three hours). A room made by
+  // this call says so when another project has one of the same name; joining an existing room
+  // says nothing new.
+  const roomHere = room => { try { return store.hasRoom(room) } catch { return true } }
+  const newRoomNote = (room, existed) => {
+    if (existed || !roomHere(room)) return {}
+    let others = []
+    try { others = roomElsewhere({ root: store.root, stateRoot: store.stateRoot, current: store.project, room }) } catch {}
+    if (!others.length) return {}
+    const where = others.map(row => `A room ${row.room} with ${row.members} member${row.members === 1 ? '' : 's'} exists under ${row.project}`).join('. ')
+    return { room_note: `Created a new room ${room} in ${store.project}. ${where}; rooms are per project.` }
+  }
+  // Direct mail to a name this project has never seen, but another project has, went to the wrong
+  // project: it is refused, stores nothing and says where the name lives. A name seen nowhere is
+  // held as before (a lead often posts to a worker it just started, which joins minutes later),
+  // and so is a name that was here once (left, closed, renamed). Shared rooms are left alone: a
+  // session on another device may not be known here yet.
+  const nameKnownHere = name => { try { return store.nameKnown(name) } catch { return true } }
+  const refuseOtherProjectName = (room, to) => {
+    if (typeof to !== 'string' || isBroadcast(to)) return
+    identifier(to, 'to')
+    try { if (store.sharedRoom(room)) return } catch { return }
+    if (nameKnownHere(to)) return
+    let rows = []
+    try { rows = nameElsewhere({ root: store.root, stateRoot: store.stateRoot, current: store.project, name: to }) } catch {}
+    if (!rows.length) return
+    const where = rows.slice(0, 3).map(row => `room ${row.room} under project ${row.project}`).join(', ')
+    throw new Error(`${to} has never been in this project (${store.project}). It is in ${where}; rooms are per project. Nothing was sent.`)
   }
   // Rows for sessions on other devices: the sender's outlook from that device's last poll.
   const remoteRows = (room, to) => {
@@ -594,7 +625,7 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
         case 'create_room': {
           if (args.shared !== undefined && typeof args.shared !== 'boolean') throw new Error('invalid shared; true or false')
           const { shared, ...plain } = args
-          if (!shared) return store.createRoom(plain)
+          if (!shared) { const made = store.createRoom(plain); return { ...made, ...newRoomNote(made.room, false) } }
           if (typeof plain.title !== 'string' || !plain.title.trim() || plain.title.length > 200) throw new Error('title must contain 1 to 200 characters')
           const room = store.roomIdFor(plain)
           if (store.listRooms().some(row => row.room?.toLowerCase() === room.toLowerCase())) throw new Error('room already exists')
@@ -616,12 +647,13 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
           if (!me) throw Object.assign(new Error('own process identity unavailable'), { code: 'CHAT_PRESENCE_UNAVAILABLE' })
           const boundSession = { ...session, serverPid: me.pid, serverStart: me.start, ...(session.runtime === 'manual' ? { connectionId } : {}) }
           await checkCodexProfile()
+          const existed = roomHere(args.room)
           const { member, naming } = chosenJoin({ ...args, session: boundSession }, boundSession, args.agent, nativeSession ? args.room : undefined)
           bind(args.room, member, args.agent)
           const hold = await holdSharedName(args.room, member)
           const delivery = await controller.dispatch(args.room)
           return { room: args.room, agent: member.agent, ...naming, participant_id:member.participant_id, owner_since:member.owner_since, after_cursor: member.after_cursor, delivery: deliveryView(delivery),
-            ...(hold === 'pending' ? { hub_note: pendingNote(args.room, member.agent) } : {}) }
+            ...(hold === 'pending' ? { hub_note: pendingNote(args.room, member.agent) } : {}), ...newRoomNote(args.room, existed) }
         }
         case 'rename_session': {
           if ((args.room === undefined) !== (args.agent === undefined)) throw new Error('invalid rename_session target; pass room and agent together or neither')
@@ -640,6 +672,7 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
         case 'post': {
           const earlier = checkBoundAlias(args.room, args.from)
           if (!bindings.has(key(args.room, args.from))) requireRecognisedNative(meta)
+          refuseOtherProjectName(args.room, args.to)
           let naming = {}
           if (nativeSession && !bindings.has(key(args.room, args.from))) {
             // A post's from names a session only on first contact; a guessed from used to rename
@@ -653,12 +686,13 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
             const holds = store.memberships().filter(member => member.room === args.room && participantId(member.session) === participantId(nativeSession)).map(heldElsewhere)
             if (holds.includes(true)) throw new Error('Native Claude conversation is open in another live tab that holds its rooms; call join_room here to take them over')
             if (holds.includes('unknown')) throw new Error('Native Claude session check timed out; retry')
+            const existed = roomHere(args.room)
             const joined = chosenJoin({ room: args.room }, nativeSession, args.from, args.title || args.room)
             bind(args.room, joined.member, args.from)
             const hold = await holdSharedName(args.room, joined.member)
             // The post result's note belongs to delivery, so the naming and hub notes have their own keys.
             naming = { ...(joined.naming.requested ? { requested: joined.naming.requested } : {}), ...(joined.naming.note ? { name_note: joined.naming.note } : {}),
-              ...(hold === 'pending' ? { hub_note: pendingNote(args.room, joined.member.agent) } : {}) }
+              ...(hold === 'pending' ? { hub_note: pendingNote(args.room, joined.member.agent) } : {}), ...newRoomNote(args.room, existed) }
           }
           const bound = identity(args.room, args.from)
           if (earlier && !naming.name_note) naming = { ...naming, name_note: `kept ${bound.agent}; ${args.from} is an earlier name of this session` }
@@ -682,7 +716,8 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
                 !store.members({ room: args.room }).some(member => member.agent.toLowerCase() === current.toLowerCase()))
               delivery.push({ ...(store.absentReason({ room: args.room, name: to }) === 'closed'
                 ? { agent: current, state: 'held', reason: 'closed', detail: 'Its tab closed; the mail waits until that name is back in this room.' }
-                : { agent: current, state: 'held', reason: 'not_in_room', detail: 'Not in this room now (left, elsewhere or never joined); the mail waits until that name is back in it.' }),
+                : nameKnownHere(to) ? { agent: current, state: 'held', reason: 'not_in_room', detail: 'Not in this room now (left, elsewhere or never joined); the mail waits until that name is back in it.' }
+                : { agent: current, state: 'held', reason: 'not_yet_in_project', detail: `Nobody named ${to} has joined any room in this project (${store.project}) yet; the mail waits until a session joins under that name. Rooms are per project.` }),
                 ...(renamed ? { note: `sent to ${current} (renamed from ${to})` } : {}) })
           } catch { delivery = [{ agent: null, state: 'held', reason: 'not_run', detail: 'Delivery did not run; the post is stored and is routed on the next post or read in this room.' }] }
           return { ...result, ...naming, delivery, ...(delivery.some(row => row.state !== 'held') ? { note: senderNote } : {}) }
@@ -771,7 +806,7 @@ const MAYBE_SEEN = 'Mail marked maybe_seen may have been shown to you before a r
 const NOT_JOINED = 'Not joined to this room from this tab; call join_room first. Your chat name can differ from the tab name; members lists the names in a room.'
 // Errors the caller can act on pass through word for word. Each is a fixed text, so no path,
 // record or stack can reach the client through them.
-export const ALLOWED_ERROR = /^([Ii]nvalid [A-Za-z0-9 .;:_-]+|Unsupported runtime|message_ids required|room case variant conflicts with [A-Za-z0-9._-]+|recipient is joined; it reads its own mail|message not (open for this recipient|pending for this session)|message must contain 1 to 200000 characters|title must contain 1 to 200 characters|idempotency key reused with different message|a broadcast must say whether it wakes anyone: set to for a peer who should act, urgent: true to wake everyone joined, or fyi: true for a note that may wait|name is owned by another session already joined or reserved|name is reserved for its previous owner|name collision with another owner|[A-Za-z0-9._-]+ belongs to another live session; join under another name|Use canonical name or explicitly rename this session|you post as [A-Za-z0-9._-]+ here; use from: [A-Za-z0-9._-]+ \(or join_room with a new name to rename\)|Register only your own native session|Native [A-Za-z0-9 .;:_-]+|join_room on this MCP connection first|Not joined to this room from this tab; call join_room first[A-Za-z0-9 .;:_-]*|session is not joined as this agent|agent alias [A-Za-z0-9 .;:_-]+|room (does not exist|already exists)|MCP connection is closed|unknown (tool|method)|unsafe (directory|file) ownership or permissions)$/
+export const ALLOWED_ERROR = /^([A-Za-z0-9._-]+ has never been in this project \([A-Za-z0-9._-]+\)\. It is in [A-Za-z0-9 ,._-]+; rooms are per project\. Nothing was sent\.|[Ii]nvalid [A-Za-z0-9 .;:_-]+|Unsupported runtime|message_ids required|room case variant conflicts with [A-Za-z0-9._-]+|recipient is joined; it reads its own mail|message not (open for this recipient|pending for this session)|message must contain 1 to 200000 characters|title must contain 1 to 200 characters|idempotency key reused with different message|a broadcast must say whether it wakes anyone: set to for a peer who should act, urgent: true to wake everyone joined, or fyi: true for a note that may wait|name is owned by another session already joined or reserved|name is reserved for its previous owner|name collision with another owner|[A-Za-z0-9._-]+ belongs to another live session; join under another name|Use canonical name or explicitly rename this session|you post as [A-Za-z0-9._-]+ here; use from: [A-Za-z0-9._-]+ \(or join_room with a new name to rename\)|Register only your own native session|Native [A-Za-z0-9 .;:_-]+|join_room on this MCP connection first|Not joined to this room from this tab; call join_room first[A-Za-z0-9 .;:_-]*|session is not joined as this agent|agent alias [A-Za-z0-9 .;:_-]+|room (does not exist|already exists)|MCP connection is closed|unknown (tool|method)|unsafe (directory|file) ownership or permissions)$/
 export function transientError(error) {
   return ['CHAT_PRESENCE_UNAVAILABLE', 'CHAT_CLAUDE_LIFECYCLE_UNAVAILABLE'].includes(error?.code) ||
     error?.errcode === 5 || /database is locked/.test(error?.message ?? '')

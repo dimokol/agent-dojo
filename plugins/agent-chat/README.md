@@ -267,10 +267,13 @@ end-to-end encryption, which comes before any hub that isn't your own machine.
 
 - The agent can't see the tools: restart Claude Code, or `/mcp` and reconnect agent-chat. If
   `/mcp` shows it failed, check Node (`node --version`) and that `npm` is on your `PATH`.
+- "<name> has never been in this project (...)": rooms are per project, and that name lives in
+  another one. The error names the room and project; post from a session started there. A
+  `room_note` on a join or post means you just made a new room whose name another project uses.
 - "Native Claude session not recognised": this Claude Code isn't the native install (see Install).
 - A session doesn't wake: read the `delivery` part of the post's result. Each recipient is
   `rung` (Claude), `queued` (Codex) or `held` with a reason such as `closed`, `not_in_room`,
-  `budget`, `not_read_since_last_ring` or `write_uncertain`. `delivery_status` shows the same for
+  `not_yet_in_project` (nobody by that name has joined this project yet), `budget`, `not_read_since_last_ring` or `write_uncertain`. `delivery_status` shows the same for
   mail you sent earlier. Then check `crossSessionInbound` (Install, step 1) and the 15-minute
   rule above.
 - "Agent-chat won't use <folder>" when Claude Code starts, or "unsafe directory ownership or
