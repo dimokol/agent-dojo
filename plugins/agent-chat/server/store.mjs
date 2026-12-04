@@ -25,13 +25,14 @@ export const staleRingMs = 15 * 60_000
 // this one when AGENT_CHAT_ROOT is unset.
 export const defaultChatRoot = () => path.join(os.homedir(), ...distribution.chatRoot)
 
-function validatePost({ room, from, to = 'all', channel = 'main', message, reply_to, idempotency_key, fyi, urgent }) {
+function validatePost({ room, from, to = 'all', channel = 'main', message, reply_to, idempotency_key, fyi, urgent, from_project }) {
   identifier(room, 'room'); identifier(from, 'from'); identifier(channel, 'channel')
+  if (from_project !== undefined) identifier(from_project, 'from_project')
   if (!isBroadcast(to)) identifier(to, 'to')
   if (typeof message !== 'string' || !message.trim() || message.length > 200_000) throw new Error('message must contain 1 to 200000 characters')
   if (reply_to !== undefined && reply_to !== null && (typeof reply_to !== 'string' || reply_to.length > 128)) throw new Error('invalid reply_to')
   if (idempotency_key !== undefined && (typeof idempotency_key !== 'string' || !idempotency_key || idempotency_key.length > 200)) throw new Error('invalid idempotency_key')
-  return { room, from, to, channel, message, reply_to, idempotency_key, policy: postPolicy({ to, fyi, urgent }) }
+  return { room, from, to, channel, message, reply_to, idempotency_key, policy: postPolicy({ to, fyi, urgent }), ...(from_project ? { from_project } : {}) }
 }
 
 export function createStore({ root: givenRoot, projectRoot, stateRoot = path.join(givenRoot, '.runtime'), now = Date.now }) {
@@ -229,7 +230,7 @@ export function createStore({ root: givenRoot, projectRoot, stateRoot = path.joi
     return rows
   }
   const appendPost = (args, state) => locked(path.join(privateDir, `room-${args.room}`), () => {
-    const { room, from, to, channel, message, reply_to, idempotency_key, policy } = args
+    const { room, from, to, channel, message, reply_to, idempotency_key, policy, from_project } = args
     if (!roomExists(room)) makeRoom(room, room)
     const old = records(room)
     // Without state (the canonical-only fallback) the sender name is the only identity.
@@ -242,13 +243,13 @@ export function createStore({ root: givenRoot, projectRoot, stateRoot = path.joi
       if (sharedRoom && !String(previous.from_id ?? '').startsWith('remote:')) toOutbox(sharedRoom, previous)
       return { room, message_id: previous.id, cursor: previous.cursor, duplicate: true }
     }
-    const from_id = state ? owner(state, from)?.id ?? null : undefined
+    const from_id = state ? (from_project ? null : owner(state, from)?.id ?? null) : undefined
     // The canonical record names its broadcast audience, so recovery after a
     // crash before the metadata write routes it to exactly these members.
     const audience = state && isBroadcast(to) ? Object.values(state.rooms[room]?.members ?? {}).filter(member =>
       member.joined && member.participant_id !== from_id && member.after_cursor <= old.length).map(member => member.participant_id) : undefined
     const shared = sharedOf(room)
-    const record = { ...(state?{from_id,to_id:isBroadcast(to)?null:(shared && remoteHolder(state.rooms[room], to)) || (owner(state,to)?.id??null)}:{}), id: crypto.randomUUID(), ts: new Date().toISOString(), from, to, channel, reply_to: reply_to ?? null, message, ...policy, ...(audience ? { audience } : {}), ...(idempotency_key ? { idempotency_key } : {}) }
+    const record = { ...(state?{from_id,to_id:isBroadcast(to)?null:(shared && remoteHolder(state.rooms[room], to)) || (owner(state,to)?.id??null)}:{}), id: crypto.randomUUID(), ts: new Date().toISOString(), from, to, channel, reply_to: reply_to ?? null, message, ...policy, ...(from_project ? { from_project } : {}), ...(audience ? { audience } : {}), ...(idempotency_key ? { idempotency_key } : {}) }
     append(paths(room).log, JSON.stringify(record) + '\n')
     if (shared) toOutbox(shared, record)
     const current = records(room)
@@ -644,7 +645,7 @@ export function createStore({ root: givenRoot, projectRoot, stateRoot = path.joi
       return transact(state => Object.hasOwn(state.nameOwners ?? {}, wanted) ||
         Object.values(state.rooms).some(rs => [...Object.values(rs.members ?? {}), ...Object.values(rs.retired_members ?? {})].some(row => row.agent.toLowerCase() === wanted) ||
           Object.values(rs.remote_members ?? {}).some(row => String(row.alias).toLowerCase() === wanted)) ||
-        fs.readdirSync(roomsDir).some(room => logOrNull(room)?.some(message => String(message.from).toLowerCase() === wanted)))
+        fs.readdirSync(roomsDir).some(room => logOrNull(room)?.some(message => !message.from_project && String(message.from).toLowerCase() === wanted)))
     },
     // The current name of whoever owns `name` now: a renamed session for its reserved old name.
     ownerName(name) { identifier(name, 'agent'); return transact(state => owner(state, name)?.name ?? null) },

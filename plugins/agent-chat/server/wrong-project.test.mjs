@@ -30,13 +30,16 @@ async function fixture(t) {
   // dimokol.com: pc-desk with six members.
   const owner = open(there)
   await owner.service.call('create_room', { room: 'pc-desk', title: 'pc-desk' })
-  for (const name of ['TrackTools', 'TsabukaDesk', 'HandPen', 'StartSmooth', 'DriveList', 'RideblyMacLead'])
-    await open(there).service.call('join_room', { room: 'pc-desk', agent: name, session: { id: name, runtime: 'manual' } })
+  const peers = {}
+  for (const name of ['TrackTools', 'TsabukaDesk', 'HandPen', 'StartSmooth', 'DriveList', 'RideblyMacLead']) {
+    peers[name] = open(there)
+    await peers[name].service.call('join_room', { room: 'pc-desk', agent: name, session: { id: name, runtime: 'manual' } })
+  }
   // dimokritos.dev: a native Claude worker.
   const self = processIdentity(process.pid)
   const session = { runtime: 'claude', id: LAUNCH, profileHome: profile, clientPid: self.pid, clientStart: self.start, serverPid: self.pid, serverStart: self.start }
   const worker = open(here, { adapters: { deliver: async () => ({ status: 'accepted' }) }, inferSession: () => session, resolveConversation: () => CONV })
-  return { open, here, there, worker }
+  return { open, here, there, worker, peers }
 }
 
 const WARNING = 'Created a new room pc-desk in dimokritos.dev. A room pc-desk with 6 members exists under dimokol.com; rooms are per project.'
@@ -75,22 +78,66 @@ test('joining a room that already exists in this project says nothing, even if a
   assert.equal(joined.room_note, undefined)
 })
 
-const REFUSED = name => `${name} has never been in this project (dimokritos.dev). It is in room pc-desk under project dimokol.com; rooms are per project. Nothing was sent.`
+// Since 2026-12-04 mail to a name joined in exactly one other project goes there instead.
+const ROUTED = name => `${name} is not in dimokritos.dev; this went to room pc-desk under project dimokol.com, where ${name} is joined. A reply comes back to you here.`
 
-test('the 2026-11-30 case: mail to names that live only in another project is refused and stores nothing', async t => {
+test('mail to a name joined only in another project is delivered there, marked with the sender project', async t => {
   const f = await fixture(t)
   await f.worker.service.call('join_room', { room: 'pc-desk', agent: 'AnytypeDigest' })
-  for (const name of ['TrackTools', 'TsabukaDesk', 'tracktools']) {
-    await assert.rejects(f.worker.service.call('post', { room: 'pc-desk', from: 'AnytypeDigest', to: name, message: 'report' }), error => {
-      assert.equal(error.message, REFUSED(name)); assert.match(error.message, ALLOWED_ERROR); return true
-    })
-  }
+  const posted = await f.worker.service.call('post', { room: 'pc-desk', from: 'AnytypeDigest', to: 'TrackTools', message: 'report' })
+  assert.equal(posted.project, 'dimokol.com'); assert.equal(posted.room, 'pc-desk'); assert.equal(posted.route_note, ROUTED('TrackTools'))
+  assert.deepEqual(f.worker.store.history({ room: 'pc-desk' }), [])
+  const inbox = await f.peers.TrackTools.service.call('inbox', { room: 'pc-desk', agent: 'TrackTools' })
+  assert.deepEqual(inbox.map(row => [row.from, row.from_project, row.message]), [['AnytypeDigest', 'dimokritos.dev', 'report']])
+  // Case does not matter, as for any name.
+  assert.equal((await f.worker.service.call('post', { room: 'pc-desk', from: 'AnytypeDigest', to: 'tracktools', message: 'again' })).project, 'dimokol.com')
+})
+
+test('a reply goes back to the project the sender is joined in, with or without reply_to', async t => {
+  const f = await fixture(t)
+  await f.worker.service.call('join_room', { room: 'pc-desk', agent: 'AnytypeDigest' })
+  const first = await f.worker.service.call('post', { room: 'pc-desk', from: 'AnytypeDigest', to: 'TrackTools', message: 'report' })
+  const reply = await f.peers.TrackTools.service.call('post', { room: 'pc-desk', from: 'TrackTools', to: 'AnytypeDigest', reply_to: first.message_id, message: 'got it' })
+  assert.equal(reply.project, 'dimokritos.dev')
+  const plain = await f.peers.TsabukaDesk.service.call('post', { room: 'pc-desk', from: 'TsabukaDesk', to: 'AnytypeDigest', message: 'me too' })
+  assert.equal(plain.project, 'dimokritos.dev')
+  const inbox = await f.worker.service.call('inbox', { room: 'pc-desk', agent: 'AnytypeDigest' })
+  assert.deepEqual(inbox.map(row => [row.from, row.from_project, row.message]), [['TrackTools', 'dimokol.com', 'got it'], ['TsabukaDesk', 'dimokol.com', 'me too']])
+  // The sender's name did not become a dimokol.com name by being carried there.
+  assert.equal(f.peers.TrackTools.store.nameKnown('AnytypeDigest'), false)
+})
+
+test('a name joined in two other projects needs project; a wrong project is refused', async t => {
+  const f = await fixture(t)
+  const third = path.join(path.dirname(f.here), 'third.dev'); fs.mkdirSync(third, { mode: 0o700 })
+  const t3 = f.open(third)
+  await t3.service.call('create_room', { room: 'desk', title: 'desk' })
+  await t3.service.call('join_room', { room: 'desk', agent: 'TrackTools', session: { id: 'tt3', runtime: 'manual' } })
+  await f.worker.service.call('join_room', { room: 'pc-desk', agent: 'AnytypeDigest' })
+  await assert.rejects(f.worker.service.call('post', { room: 'pc-desk', from: 'AnytypeDigest', to: 'TrackTools', message: 'x' }), error => {
+    assert.match(error.message, /^TrackTools is joined in more than one project \((dimokol\.com, third\.dev|third\.dev, dimokol\.com)\); pass project to choose\. Nothing was sent\.$/)
+    assert.match(error.message, ALLOWED_ERROR); return true })
+  const chosen = await f.worker.service.call('post', { room: 'pc-desk', from: 'AnytypeDigest', to: 'TrackTools', project: 'third.dev', message: 'x' })
+  assert.deepEqual([chosen.project, chosen.room], ['third.dev', 'desk'])
+  await assert.rejects(f.worker.service.call('post', { room: 'pc-desk', from: 'AnytypeDigest', to: 'Nobody', project: 'dimokol.com', message: 'x' }), error => {
+    assert.equal(error.message, 'Nobody is not joined in any room of project dimokol.com. Nothing was sent.'); assert.match(error.message, ALLOWED_ERROR); return true })
+})
+
+const REFUSED = name => `${name} has never been in this project (dimokritos.dev). It is in room pc-desk under project dimokol.com; rooms are per project. Nothing was sent.`
+
+test('a name in another project that is not joined anywhere now is still refused and stores nothing', async t => {
+  const f = await fixture(t)
+  await f.peers.HandPen.service.call('leave_room', { room: 'pc-desk', agent: 'HandPen' })
+  await f.worker.service.call('join_room', { room: 'pc-desk', agent: 'AnytypeDigest' })
+  await assert.rejects(f.worker.service.call('post', { room: 'pc-desk', from: 'AnytypeDigest', to: 'HandPen', message: 'report' }), error => {
+    assert.equal(error.message, REFUSED('HandPen')); assert.match(error.message, ALLOWED_ERROR); return true })
   assert.deepEqual(f.worker.store.history({ room: 'pc-desk' }), [])
 })
 
-test('a refused first post joins nothing and makes no room', async t => {
+test('a sender joined nowhere here is told to join first; nothing is made', async t => {
   const f = await fixture(t)
-  await assert.rejects(f.worker.service.call('post', { room: 'pc-desk', from: 'AnytypeDigest', to: 'TrackTools', message: 'report' }), { message: REFUSED('TrackTools') })
+  await assert.rejects(f.worker.service.call('post', { room: 'pc-desk', from: 'AnytypeDigest', to: 'TrackTools', message: 'report' }), error => {
+    assert.equal(error.message, 'join a room in dimokritos.dev first, so a reply from TrackTools can reach you. Nothing was sent.'); assert.match(error.message, ALLOWED_ERROR); return true })
   assert.equal(f.worker.store.hasRoom('pc-desk'), false)
   assert.deepEqual(f.worker.store.memberships(), [])
 })

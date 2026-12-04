@@ -52,3 +52,11 @@ export function nameElsewhere({ root, stateRoot, current, name }) {
     }))
   return rows.sort((a, b) => Number(b.joined) - Number(a.joined))
 }
+
+// The repository folder of another project, from its project.json; null when unreadable.
+export function projectRootOf({ root, project }) {
+  try {
+    const owner = readJson(path.join(root, project, 'project.json'), null)?.project_root
+    return typeof owner === 'string' ? owner : null
+  } catch { return null }
+}
