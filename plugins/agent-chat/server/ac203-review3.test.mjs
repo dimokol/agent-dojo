@@ -117,7 +117,7 @@ test('review3 4: a bound alias another tab owns now is refused with the name thi
 test('review3 5: mail to a name nobody owned reaches the session that takes it with an old row in the room', async t => {
   const f = fixture(t), peer = await f.peer(['r2'])
   const posted = await peer.call('post', { room: 'r2', from: 'Peer', to: 'Beta', message: 'to-unowned-Beta' })
-  assert.equal(posted.delivery[0].reason, 'not_in_room')
+  assert.equal(posted.delivery[0].reason, 'not_yet_in_project')
   const first = f.native(f.claude(L1, f.profile(1)), CONV)
   await first.call('join_room', { room: 'r2', agent: 'Alpha' })
   await first.call('post', { room: 'r2', from: 'Alpha', fyi: true, message: 'hello' })
