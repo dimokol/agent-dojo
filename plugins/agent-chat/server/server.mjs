@@ -20,7 +20,7 @@ import { isVerifiedVersion, sessionClaudeVersion, versionCheckOff } from './clau
 import { shownInInbox, transcriptOf } from './transcript-receipts.mjs'
 import { clearRing, defaultWakeDir, sweepWakeFiles, wakeMode } from './wake-ring.mjs'
 import { syncFor } from './sync.mjs'
-import { roomElsewhere, nameElsewhere } from './other-projects.mjs'
+import { roomElsewhere, nameElsewhere, projectRootOf } from './other-projects.mjs'
 export { projectRoot } from './project-scope.mjs'
 const { createStore, defaultChatRoot } = await import('./store.mjs')
 const { identifier, unsafeFolderLine } = await import('./store-files.mjs')
@@ -85,7 +85,7 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
   // What a model needs to read and answer a message. Participant IDs, the broadcast audience,
   // idempotency keys and receipts stay on disk, and default values are left out: on a short
   // message they were most of the tokens.
-  const messageView = ({ message_id, id, ts, from, to, channel, reply_to, message, fyi, urgent }) => ({ message_id: message_id ?? id, ts, from, to,
+  const messageView = ({ message_id, id, ts, from, from_project, to, channel, reply_to, message, fyi, urgent }) => ({ message_id: message_id ?? id, ts, from, ...(from_project ? { from_project } : {}), to,
     ...(channel && channel !== 'main' ? { channel } : {}), ...(reply_to ? { reply_to } : {}), message, ...(fyi ? { fyi } : {}), ...(urgent ? { urgent } : {}) })
   // Per recipient: rung (Claude socket written), queued (Codex) or held with a reason. Only a
   // held row explains itself; a rung or queued one is covered by the post's note.
@@ -163,6 +163,66 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
     if (!rows.length) return
     const where = rows.slice(0, 3).map(row => `room ${row.room} under project ${row.project}`).join(', ')
     throw new Error(`${to} has never been in this project (${store.project}). It is in ${where}; rooms are per project. Nothing was sent.`)
+  }
+  // Mail to a name joined in another project goes there (2026-12-04: Dimokritos wanted a tab in
+  // one project to reach a lane in another, and #30 only refused). The record keeps from_project,
+  // so a reply to it comes back to the project the sender is joined in. It is never a silent
+  // guess: one project must hold the name joined, or the caller names it with project.
+  const others = new Map()
+  const otherProject = project => {
+    if (!others.has(project)) {
+      const projectRoot = projectRootOf({ root: store.root, project })
+      if (!projectRoot) throw new Error(`project ${project} was not found. Nothing was sent.`)
+      const other = createStore({ root: store.root, projectRoot, stateRoot: store.stateRoot })
+      others.set(project, { store: other, controller: createController({ store: other, adapters }) })
+    }
+    return others.get(project)
+  }
+  const joinedElsewhere = to => { try { return nameElsewhere({ root: store.root, stateRoot: store.stateRoot, current: store.project, name: to }).filter(row => row.joined) } catch { return [] } }
+  const pickRoom = (rows, room) => (rows.find(row => row.room.toLowerCase() === String(room).toLowerCase()) ?? rows[0]).room
+  const crossRoute = args => {
+    const to = args.to
+    if (typeof to !== 'string' || isBroadcast(to)) return null
+    identifier(to, 'to')
+    if (args.project !== undefined) identifier(args.project, 'project')
+    if (args.project !== undefined && args.project !== store.project) {
+      const rows = joinedElsewhere(to).filter(row => row.project === args.project)
+      if (!rows.length) throw new Error(`${to} is not joined in any room of project ${args.project}. Nothing was sent.`)
+      return { project: args.project, room: pickRoom(rows, args.room) }
+    }
+    if (args.project === store.project) return null
+    try { if (store.sharedRoom(args.room)) return null } catch { return null }
+    // A reply to mail that came from another project goes back there.
+    if (args.reply_to) {
+      let origin
+      try { origin = store.history({ room: args.room, limit: 10000 }).find(row => (row.message_id ?? row.id) === args.reply_to) } catch {}
+      if (origin?.from_project && origin.from.toLowerCase() === to.toLowerCase()) {
+        const rows = joinedElsewhere(to).filter(row => row.project === origin.from_project)
+        if (rows.length) return { project: origin.from_project, room: pickRoom(rows, args.room) }
+      }
+    }
+    if (nameKnownHere(to)) return null
+    const rows = joinedElsewhere(to)
+    const projects = [...new Set(rows.map(row => row.project))]
+    if (projects.length > 1) throw new Error(`${to} is joined in more than one project (${projects.slice(0, 3).join(', ')}); pass project to choose. Nothing was sent.`)
+    return projects.length ? { project: projects[0], room: pickRoom(rows, args.room) } : null
+  }
+  const crossPost = async (args, route) => {
+    // The sender posts under its name in this project, and must be joined here so a reply can reach it.
+    let from = bindings.has(key(args.room, args.from)) ? identity(args.room, args.from).agent : null
+    if (!from && nativeSession) {
+      const own = store.memberships().find(member => member.joined && participantId(member.session) === participantId(nativeSession))
+      from = own?.agent ?? null
+    }
+    if (!from) throw new Error(`join a room in ${store.project} first, so a reply from ${args.to} can reach you. Nothing was sent.`)
+    const other = otherProject(route.project)
+    const { room, from: _f, project: _p, sessionId: _s, participantId: _i, ...rest } = args
+    const result = other.store.post({ ...rest, room: route.room, from, from_project: store.project })
+    let delivery
+    try { delivery = deliveryView(await other.controller.dispatch(route.room)) }
+    catch { delivery = [{ agent: args.to, state: 'held', reason: 'not_run', detail: 'Delivery did not run; the post is stored and is routed on the next post or read in that room.' }] }
+    return { ...result, project: route.project, route_note: `${args.to} is not in ${store.project}; this went to room ${route.room} under project ${route.project}, where ${args.to} is joined. A reply comes back to you here.`,
+      delivery, ...(delivery.some(row => row.state !== 'held') ? { note: senderNote } : {}) }
   }
   // Rows for sessions on other devices: the sender's outlook from that device's last poll.
   const remoteRows = (room, to) => {
@@ -672,6 +732,8 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
         case 'post': {
           const earlier = checkBoundAlias(args.room, args.from)
           if (!bindings.has(key(args.room, args.from))) requireRecognisedNative(meta)
+          const route = crossRoute(args)
+          if (route) return await crossPost(args, route)
           refuseOtherProjectName(args.room, args.to)
           let naming = {}
           if (nativeSession && !bindings.has(key(args.room, args.from))) {
@@ -806,7 +868,7 @@ const MAYBE_SEEN = 'Mail marked maybe_seen may have been shown to you before a r
 const NOT_JOINED = 'Not joined to this room from this tab; call join_room first. Your chat name can differ from the tab name; members lists the names in a room.'
 // Errors the caller can act on pass through word for word. Each is a fixed text, so no path,
 // record or stack can reach the client through them.
-export const ALLOWED_ERROR = /^([A-Za-z0-9._-]+ has never been in this project \([A-Za-z0-9._-]+\)\. It is in [A-Za-z0-9 ,._-]+; rooms are per project\. Nothing was sent\.|[Ii]nvalid [A-Za-z0-9 .;:_-]+|Unsupported runtime|message_ids required|room case variant conflicts with [A-Za-z0-9._-]+|recipient is joined; it reads its own mail|message not (open for this recipient|pending for this session)|message must contain 1 to 200000 characters|title must contain 1 to 200 characters|idempotency key reused with different message|a broadcast must say whether it wakes anyone: set to for a peer who should act, urgent: true to wake everyone joined, or fyi: true for a note that may wait|name is owned by another session already joined or reserved|name is reserved for its previous owner|name collision with another owner|[A-Za-z0-9._-]+ belongs to another live session; join under another name|Use canonical name or explicitly rename this session|you post as [A-Za-z0-9._-]+ here; use from: [A-Za-z0-9._-]+ \(or join_room with a new name to rename\)|Register only your own native session|Native [A-Za-z0-9 .;:_-]+|join_room on this MCP connection first|Not joined to this room from this tab; call join_room first[A-Za-z0-9 .;:_-]*|session is not joined as this agent|agent alias [A-Za-z0-9 .;:_-]+|room (does not exist|already exists)|MCP connection is closed|unknown (tool|method)|unsafe (directory|file) ownership or permissions)$/
+export const ALLOWED_ERROR = /^([A-Za-z0-9._-]+ is not joined in any room of project [A-Za-z0-9._-]+\. Nothing was sent\.|[A-Za-z0-9._-]+ is joined in more than one project \([A-Za-z0-9 ,._-]+\); pass project to choose\. Nothing was sent\.|project [A-Za-z0-9._-]+ was not found\. Nothing was sent\.|join a room in [A-Za-z0-9._-]+ first, so a reply from [A-Za-z0-9._-]+ can reach you\. Nothing was sent\.|[A-Za-z0-9._-]+ has never been in this project \([A-Za-z0-9._-]+\)\. It is in [A-Za-z0-9 ,._-]+; rooms are per project\. Nothing was sent\.|[Ii]nvalid [A-Za-z0-9 .;:_-]+|Unsupported runtime|message_ids required|room case variant conflicts with [A-Za-z0-9._-]+|recipient is joined; it reads its own mail|message not (open for this recipient|pending for this session)|message must contain 1 to 200000 characters|title must contain 1 to 200 characters|idempotency key reused with different message|a broadcast must say whether it wakes anyone: set to for a peer who should act, urgent: true to wake everyone joined, or fyi: true for a note that may wait|name is owned by another session already joined or reserved|name is reserved for its previous owner|name collision with another owner|[A-Za-z0-9._-]+ belongs to another live session; join under another name|Use canonical name or explicitly rename this session|you post as [A-Za-z0-9._-]+ here; use from: [A-Za-z0-9._-]+ \(or join_room with a new name to rename\)|Register only your own native session|Native [A-Za-z0-9 .;:_-]+|join_room on this MCP connection first|Not joined to this room from this tab; call join_room first[A-Za-z0-9 .;:_-]*|session is not joined as this agent|agent alias [A-Za-z0-9 .;:_-]+|room (does not exist|already exists)|MCP connection is closed|unknown (tool|method)|unsafe (directory|file) ownership or permissions)$/
 export function transientError(error) {
   return ['CHAT_PRESENCE_UNAVAILABLE', 'CHAT_CLAUDE_LIFECYCLE_UNAVAILABLE'].includes(error?.code) ||
     error?.errcode === 5 || /database is locked/.test(error?.message ?? '')
