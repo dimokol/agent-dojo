@@ -179,3 +179,26 @@ test('broadcasts and mail to joined members are unchanged', async t => {
   assert.ok(broadcast.message_id)
   assert.equal(f.worker.store.history({ room: 'pc-desk' }).length, 2)
 })
+
+// 2026-12-04: a post from agent-chats to PCDesk, which only a session on the PC holds in the shared
+// room pc-desk, was stored and queued for the hub, which refuses a sender with no name there, so it
+// would have waited in the outbox for good. It is refused until the hub can carry such mail.
+test('cross-project mail whose only holder is on another device, in a shared room, is refused and stores nothing', async t => {
+  const f = await fixture(t)
+  const there = f.open(f.there).store
+  there.createRoom({ room: 'desk', title: 'desk', shared: { project: 'example.com/owner/repo' } })
+  there.setRemoteMember('desk', { alias: 'PCDesk', device: 'pc', device_name: 'pc', participant: 'p1', joined: true, runtime: 'claude' })
+  await f.worker.service.call('join_room', { room: 'work', agent: 'AnytypeDigest' })
+  const text = 'PCDesk is reachable only in shared room desk of project dimokol.com, and the hub does not carry mail from another project yet; post from a session joined there. Nothing was sent.'
+  await assert.rejects(f.worker.service.call('post', { room: 'work', from: 'AnytypeDigest', to: 'PCDesk', message: 'status' }), { message: text })
+  assert.match(text, ALLOWED_ERROR)
+  assert.equal(there.history({ room: 'desk', limit: 100 }).length, 0)
+  // A name joined both in a shared room and in a room on this machine goes to the local room.
+  there.join({ room: 'desk', agent: 'TrackTools', session: there.memberships().find(row => row.agent === 'TrackTools').session })
+  // The sender's room is called desk too, so desk is the room the route would pick first.
+  await f.worker.service.call('join_room', { room: 'desk', agent: 'AnytypeDigest' })
+  const posted = await f.worker.service.call('post', { room: 'desk', from: 'AnytypeDigest', to: 'TrackTools', message: 'status', project: 'dimokol.com' })
+  assert.equal(posted.project, 'dimokol.com'); assert.equal(posted.room, 'pc-desk')
+  assert.equal(there.history({ room: 'desk', limit: 100 }).length, 0)
+  assert.equal(there.history({ room: 'pc-desk', limit: 100 }).at(-1).message, 'status')
+})
