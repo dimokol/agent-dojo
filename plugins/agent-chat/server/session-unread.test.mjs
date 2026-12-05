@@ -7,6 +7,7 @@ import { execFileSync } from 'node:child_process'
 import { createStore } from './store.mjs'
 import { createService, ALLOWED_ERROR } from './server.mjs'
 import { run } from './chat-cli.mjs'
+import { posixModesOnly } from './test-platform.mjs'
 
 // 2026-12-04, from the harness session "Lost mail at handoff": the close-self guard and the handoff
 // script read agent-chat's private state themselves to find a session's open mail, and a session
@@ -80,9 +81,6 @@ test('unread --session is read-only and needs no tab', t => {
   // A session nobody knows has nothing; bad arguments exit 2.
   assert.deepEqual(f.cli('unread', '--session', 'nobody'), { names: [], current: null, joined: [], open: [] })
   assert.throws(() => execFileSync(node, [cli, 'unread'], { env: { ...process.env, ...f.env }, stdio: 'pipe' }), error => error.status === 2)
-  // A project whose state can't be read is named, not taken for one without mail.
-  fs.chmodSync(statePath, 0o644)
-  assert.deepEqual(f.cli('unread', '--session', 'me').damaged, [{ project: 'one' }])
 })
 
 test('mail to an earlier name after a /clear shows in the inbox and leaves unread --session', async t => {
@@ -161,4 +159,12 @@ test('handoff: a name that only closed is held as before, a successor under the 
   one.restoreClaude({ session: f.tab, source: 'resume', previousConversationId: LAUNCH }, () => false)
   assert.equal(one.members({ room: 'room' }).some(row => row.agent === 'Tab'), true)
   assert.deepEqual(f.cli('owner', 'Tab')[0].chain, [])
+})
+
+test('unread --session names a project whose state it can not read, instead of reporting no mail there', posixModesOnly, t => {
+  const f = fixture(t), { one } = f.stores
+  one.createRoom({ room: 'room', title: 'Room' })
+  one.join({ room: 'room', agent: 'Me', session: { id: 'me', runtime: 'manual' } })
+  fs.chmodSync(one.statePath, 0o644)
+  assert.deepEqual(f.cli('unread', '--session', 'me').damaged, [{ project: 'one' }])
 })
