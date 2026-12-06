@@ -479,7 +479,9 @@ export function createStore({ root: givenRoot, projectRoot, stateRoot = path.joi
         const metadata = { ...session }
         rememberClaudeMembership(state,{room,agent,session})
         if (sameIdentity && previous.joined) {
-          stillOpen = true
+          // The same process as the row's: Codex rows stay joined after their tab exits, so joined
+          // alone can't tell the open tab from a thread resumed in a new process.
+          stillOpen = ['id', 'conversationId', 'clientPid', 'clientStart', 'serverPid', 'serverStart'].every(key => previous.session?.[key] === metadata[key])
           previous.session = metadata
           reclaimRetired(state, participant.id, metadata, now(), records)
           return structuredClone(previous)
@@ -505,8 +507,9 @@ export function createStore({ root: givenRoot, projectRoot, stateRoot = path.joi
         return structuredClone(member)
       })
       // A join under a handed-off name ends its record, unless it is the writing session's own
-      // still-open tab rejoining on its calls before it closes. The same participant joining again
-      // after its rows closed (a resumed Codex thread, a Claude tab whose restore missed) is back.
+      // still-open tab rejoining from the same process. The same participant joining again after its
+      // rows closed, or from a new process (a resumed Codex thread, a Claude tab whose restore
+      // missed), is back.
       clearHandoffs(stateRoot, project, [joined.agent], stillOpen ? joined.participant_id : undefined)
       return joined
     },

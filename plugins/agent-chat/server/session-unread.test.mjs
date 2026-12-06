@@ -185,6 +185,18 @@ test('handoff: the writing tab rejoining while still open keeps its record; the 
   assert.equal(held.delivery.at(-1).reason, 'closed')
 })
 
+test('handoff: a Codex thread resumed in a new process ends its record, though its row never closed', async t => {
+  const f = fixture(t), { one } = f.stores
+  one.createRoom({ room: 'room', title: 'Room' })
+  const thread = { id: 'thread', runtime: 'codex', serverPid: 200, serverStart: 'first' }
+  one.join({ room: 'room', agent: 'Lane', session: thread })
+  f.cli('handoff', '--session', 'thread')
+  one.join({ room: 'room', agent: 'Lane', session: thread })
+  assert.equal(Object.hasOwn(f.records().one ?? {}, 'lane'), true)
+  one.join({ room: 'room', agent: 'Lane', session: { ...thread, serverStart: 'resumed' } })
+  assert.equal(Object.hasOwn(f.records().one ?? {}, 'lane'), false)
+})
+
 test('handoff: two names handed to each other refuse nothing, and mail is held as before', async t => {
   const f = fixture(t), { one } = f.stores
   one.createRoom({ room: 'room', title: 'Room' })
