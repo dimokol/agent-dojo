@@ -16,6 +16,7 @@ import { migrateReadIndex, compactReadIndex, recipientStates, directTarget } fro
 import { isDismissed, dismissMail } from './dismissals.mjs'
 import { hasModeBits } from './platform.mjs'
 import { cleanRemoteText } from './hub-protocol.mjs'
+import { clearHandoffs } from './handoffs.mjs'
 
 // A doorbell nobody answered (a lost frame, a tab that closed mid-turn) must
 // not silence later mail for good. After this long it stops gating, and the
@@ -264,21 +265,34 @@ export function createStore({ root: givenRoot, projectRoot, stateRoot = path.joi
     catch { transcript_error = 'Derived transcript could not be updated; canonical post is durable' }
     return { room, message_id: record.id, cursor: current.length, ...(transcript_error ? { transcript_error } : {}) }
   })
+  // Names joined again by a tab coming back (a resume, a /clear) end their handoff records.
+  const rejoinedNames = rows => {
+    if (rows?.length && present()) clearHandoffs(stateRoot, project, [...new Set(rows.map(row => row.agent))])
+    return rows
+  }
   return {
     restoreClaude(observation, isLive) {
       const session=observation?.session
       if(session?.runtime!=='claude'||!session.conversationId||typeof isLive!=='function') throw new Error('Validated Claude lifecycle observation required')
-      return transact(state=>restoreClaudeMemberships(state,observation,{isLive,preserveUnconfirmed,now:now(),records}))
+      const result=transact(state=>{
+        const before=new Set(Object.entries(state.rooms).flatMap(([room,rs])=>Object.values(rs.members).filter(member=>member.joined).map(member=>JSON.stringify([room,member.agent]))))
+        const result=restoreClaudeMemberships(state,observation,{isLive,preserveUnconfirmed,now:now(),records})
+        return {...result,rejoined:(result?.restored??[]).filter(row=>!before.has(JSON.stringify([row.room,row.agent])))}
+      })
+      // A resumed tab is back under its names: a handoff record it left no longer applies.
+      const {rejoined,...rest}=result
+      rejoinedNames(rejoined)
+      return rest
     },
     // A /clear the server noticed before its hook restored anything (participant-identity.mjs).
     carryOverClear(session,clearedFrom) {
       if(session?.runtime!=='claude'||!session.conversationId||!clearedFrom?.length)return []
-      return transact(state=>carryOverClear(state,session,clearedFrom,now(),records))
+      return rejoinedNames(transact(state=>carryOverClear(state,session,clearedFrom,now(),records)))
     },
     // The conversation a tab switched to takes back its rows and name (participant-identity.mjs).
     takeBackName(session) {
       if(session?.runtime!=='claude'||!session.conversationId)return []
-      return transact(state=>[...adoptUnresolved(state,session,now(),records,preserveUnconfirmed),...takeBackName(state,session,now(),records)])
+      return rejoinedNames(transact(state=>[...adoptUnresolved(state,session,now(),records,preserveUnconfirmed),...takeBackName(state,session,now(),records)]))
     },
     chooseDefaultName(session,suggested,nativeName) {
       return transact(state=>{
@@ -444,7 +458,8 @@ export function createStore({ root: givenRoot, projectRoot, stateRoot = path.joi
       if (after_cursor !== undefined && (!Number.isInteger(after_cursor) || after_cursor < 0)) throw new Error('invalid after_cursor')
       if (create !== undefined && (typeof create !== 'string' || !create.trim() || create.length > 200)) throw new Error('title must contain 1 to 200 characters')
       if (create !== undefined) materialize()
-      return transact((state) => {
+      let stillOpen = false
+      const joined = transact((state) => {
         const missing = !roomExists(room)
         if (missing && create === undefined) throw new Error('room does not exist')
         const messages = missing ? [] : records(room)
@@ -464,6 +479,9 @@ export function createStore({ root: givenRoot, projectRoot, stateRoot = path.joi
         const metadata = { ...session }
         rememberClaudeMembership(state,{room,agent,session})
         if (sameIdentity && previous.joined) {
+          // The same process as the row's: Codex rows stay joined after their tab exits, so joined
+          // alone can't tell the open tab from a thread resumed in a new process.
+          stillOpen = ['id', 'conversationId', 'clientPid', 'clientStart', 'serverPid', 'serverStart'].every(key => previous.session?.[key] === metadata[key])
           previous.session = metadata
           reclaimRetired(state, participant.id, metadata, now(), records)
           return structuredClone(previous)
@@ -488,6 +506,12 @@ export function createStore({ root: givenRoot, projectRoot, stateRoot = path.joi
         reclaimRetired(state, participant.id, metadata, now(), records)
         return structuredClone(member)
       })
+      // A join under a handed-off name ends its record, unless it is the writing session's own
+      // still-open tab rejoining from the same process. The same participant joining again after its
+      // rows closed, or from a new process (a resumed Codex thread, a Claude tab whose restore
+      // missed), is back.
+      clearHandoffs(stateRoot, project, [joined.agent], stillOpen ? joined.participant_id : undefined)
+      return joined
     },
     assertMember(room, agent, sessionId, participantId) { return transact((state) => structuredClone(requireMember(state, room, agent, sessionId, participantId))) },
     leave({ room, agent, sessionId, participantId }) {
@@ -646,6 +670,18 @@ export function createStore({ root: givenRoot, projectRoot, stateRoot = path.joi
         Object.values(state.rooms).some(rs => [...Object.values(rs.members ?? {}), ...Object.values(rs.retired_members ?? {})].some(row => row.agent.toLowerCase() === wanted) ||
           Object.values(rs.remote_members ?? {}).some(row => String(row.alias).toLowerCase() === wanted)) ||
         fs.readdirSync(roomsDir).some(room => logOrNull(room)?.some(message => !message.from_project && String(message.from).toLowerCase() === wanted)))
+    },
+    // Whether a handoff record for `name` still applies: false once the name is joined in a room
+    // here again, or owned by a session other than the ones that wrote the record.
+    handoffApplies(name, record) {
+      identifier(name, 'agent')
+      if (!present()) return false
+      return transact(state => {
+        const holder = owner(state, name)
+        if (holder && !(record.by ?? []).includes(holder.id)) return false
+        const lower = name.toLowerCase()
+        return !Object.values(state.rooms).some(rs => Object.values(rs.members).some(member => member.joined && (member.agent.toLowerCase() === lower || (holder && member.participant_id === holder.id))))
+      })
     },
     // The current name of whoever owns `name` now: a renamed session for its reserved old name.
     ownerName(name) { identifier(name, 'agent'); return transact(state => owner(state, name)?.name ?? null) },

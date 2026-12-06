@@ -214,10 +214,11 @@ function reviveRetired(state,id,now) {
     } else {member.agent=name;member.owner_since=now;rs.members[name]=member}
   }
 }
-// The same conversation under a new identity (a tab that joined before its conversation was known):
-// every name `from` holds or reserves and all its open mail, whatever name it was addressed to,
-// become `to`'s. Mail with no row to hold it waits in the log for `to` to join that room.
-function moveIdentity(state,from,to,now,records) {
+// The same tab under a new identity: every name `from` holds or reserves and all its open mail,
+// whatever name it was addressed to, become `to`'s. Mail with no row to hold it waits in the log for
+// `to` to join that room. keep: the same conversation (a tab that joined before its conversation was
+// known), so receipts move as they are; otherwise (a /clear, a /resume) they reopen as moveReceipt says.
+function moveIdentity(state,from,to,now,records,keep=true) {
   for(const entry of Object.values(state.nameOwners))if(entry.participant_id===from)entry.participant_id=to
   for(const [room,rs] of Object.entries(state.rooms)) {
     let log
@@ -228,7 +229,7 @@ function moveIdentity(state,from,to,now,records) {
       const holder=rows.find(member=>member.deliveries[message.id])
       if(holder?settled(holder.deliveries[message.id]):rows.some(member=>(member.received_cursor??0)>=message.cursor))continue
       const target=rowFor(state,rs,to,sessionOf(state,to),log)
-      if(holder&&target)moveReceipt(rs,message,holder,target,from,to,now,true)
+      if(holder&&target)moveReceipt(rs,message,holder,target,from,to,now,keep)
       else {
         ;(rs.delivery_owners??={})[message.id]={participant_id:to,previous_id:from,adopted_at:now}
         if(target&&!target.deliveries[message.id])target.deliveries[message.id]={status:'pending',attempts:0,updated:new Date(now).toISOString()}
@@ -368,7 +369,10 @@ function moveTo(state,session,from,name,now,records,keep) {
   const source=keep?state.participants[from].source:state.participants[id]?.source
   adoptClosedName(state,session,name,now,records,{keep})
   if(state.participants[id]?.name!==name)return []
-  if(keep)moveIdentity(state,from,id,now,records)
+  // The takeover moves only mail to the current name. Mail to an earlier name (a rename before a
+  // /clear) stayed on the left conversation's retired row, unread for good (2026-12-04), so the
+  // earlier names and their mail move too: it is the same tab.
+  moveIdentity(state,from,id,now,records,keep)
   if(source)state.participants[id].source=source
   const back=[]
   for(const room of rejoin) {
