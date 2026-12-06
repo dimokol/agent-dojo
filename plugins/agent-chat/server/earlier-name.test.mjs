@@ -36,6 +36,7 @@ test('rename, /clear, then /resume back: mail to the earlier name follows the ta
   store.renameSession({room:'room',agent:'Old',sessionId:A,name:'New'})
   store.restoreClaude({session:{...session,conversationId:B},source:'clear',previousConversationId:A},()=>true)
   const first=store.post({room:'room',from:'Peer',to:'Old',message:'one'})
+  assert.deepEqual(ids(store.pending({room:'room',agent:'New',sessionId:A})),[first.message_id])
   store.restoreClaude({session,source:'resume',previousConversationId:B},()=>true)
   const second=store.post({room:'room',from:'Peer',to:'Old',message:'two'})
   assert.deepEqual(ids(store.pending({room:'room',agent:'New',sessionId:A})).sort(),[first.message_id,second.message_id].sort())

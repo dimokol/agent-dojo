@@ -15,7 +15,7 @@ const senderId = (state, message) => { const key = String(message.from).toLowerC
 
 function loaded({ root, stateRoot }) {
   const damaged = []
-  const all = projects({ root, stateRoot }).flatMap(({ project, dir, raw }) => {
+  const all = projects({ root, stateRoot, damaged }).flatMap(({ project, dir, raw }) => {
     // No state yet is nothing to report; a state that can't be read (damaged, loose permissions,
     // its repository folder gone) may hide mail, so it is listed.
     let value
@@ -84,13 +84,15 @@ export function sessionMail({ root, stateRoot, session }) {
   return { names: list, current, joined, open, ...(damaged.length ? { damaged } : {}) }
 }
 
-// The names a session holds now, per project: what a handoff record covers.
+// The names a session holds now, per project: what a handoff record covers. Projects that couldn't
+// be read are returned too, so the caller can say a name there may have gone unrecorded.
 export function sessionNames({ root, stateRoot, session }) {
-  const { all } = loaded({ root, stateRoot })
+  const { all, damaged } = loaded({ root, stateRoot })
   const participants = participantsOf(all, session)
-  return all.flatMap(({ project, state }) => [...participants].some(id => state.participants?.[id])
+  const held = all.flatMap(({ project, state }) => [...participants].some(id => state.participants?.[id])
     ? [{ project, names: namesIn(state, participants).filter(name => participants.has(state.nameOwners?.[name.toLowerCase()]?.participant_id)), participants: [...participants] }]
     : []).filter(row => row.names.length)
+  return { held, damaged }
 }
 
 // Who holds a name now, in each project that knows it (or only `project`), following handoffs.

@@ -458,6 +458,7 @@ export function createStore({ root: givenRoot, projectRoot, stateRoot = path.joi
       if (after_cursor !== undefined && (!Number.isInteger(after_cursor) || after_cursor < 0)) throw new Error('invalid after_cursor')
       if (create !== undefined && (typeof create !== 'string' || !create.trim() || create.length > 200)) throw new Error('title must contain 1 to 200 characters')
       if (create !== undefined) materialize()
+      let stillOpen = false
       const joined = transact((state) => {
         const missing = !roomExists(room)
         if (missing && create === undefined) throw new Error('room does not exist')
@@ -478,6 +479,7 @@ export function createStore({ root: givenRoot, projectRoot, stateRoot = path.joi
         const metadata = { ...session }
         rememberClaudeMembership(state,{room,agent,session})
         if (sameIdentity && previous.joined) {
+          stillOpen = true
           previous.session = metadata
           reclaimRetired(state, participant.id, metadata, now(), records)
           return structuredClone(previous)
@@ -502,9 +504,10 @@ export function createStore({ root: givenRoot, projectRoot, stateRoot = path.joi
         reclaimRetired(state, participant.id, metadata, now(), records)
         return structuredClone(member)
       })
-      // Another session joining under a handed-off name ends that record. The session that wrote it
-      // rejoins on its own calls until its tab closes, and that must not end it.
-      clearHandoffs(stateRoot, project, [joined.agent], joined.participant_id)
+      // A join under a handed-off name ends its record, unless it is the writing session's own
+      // still-open tab rejoining on its calls before it closes. The same participant joining again
+      // after its rows closed (a resumed Codex thread, a Claude tab whose restore missed) is back.
+      clearHandoffs(stateRoot, project, [joined.agent], stillOpen ? joined.participant_id : undefined)
       return joined
     },
     assertMember(room, agent, sessionId, participantId) { return transact((state) => structuredClone(requireMember(state, room, agent, sessionId, participantId))) },

@@ -7,20 +7,24 @@ import { projectStateKey, readJson } from './store-files.mjs'
 // members was held forever as "not_in_room". These read-only lookups let join and post say
 // where a room or a name really lives. They read other projects' room.json and state.json and
 // never their messages, and anything unreadable is skipped: a hint must never fail a call.
-// Every project under the chat root but `current` (none left out when it is unset).
-export function projects({ root, stateRoot, current }) {
+// Every project under the chat root but `current` (none left out when it is unset). A folder whose
+// project.json exists but can't be read goes into `damaged`, for callers that must not report
+// "nothing there" for it (session-mail.mjs); the hints here skip it.
+export function projects({ root, stateRoot, current, damaged = [] }) {
   let names
   try { names = fs.readdirSync(root, { withFileTypes: true }) } catch { return [] }
   return names.filter(entry => entry.isDirectory() && entry.name !== current).flatMap(entry => {
     const dir = path.join(root, entry.name)
     try {
-      const owner = readJson(path.join(dir, 'project.json'), null)?.project_root
-      if (typeof owner !== 'string') return []
+      const meta = readJson(path.join(dir, 'project.json'), null)
+      if (meta === null) return []
+      const owner = meta?.project_root
+      if (typeof owner !== 'string') { damaged.push({ project: entry.name }); return [] }
       // raw: the same read that throws when the state can't be read (null when there is none).
       const raw = () => readJson(path.join(stateRoot, 'projects', projectStateKey(root, owner), 'state.json'), null)
       const state = () => { try { return raw() } catch { return null } }
       return [{ project: entry.name, dir, state, raw }]
-    } catch { return [] }
+    } catch { damaged.push({ project: entry.name }); return [] }
   })
 }
 

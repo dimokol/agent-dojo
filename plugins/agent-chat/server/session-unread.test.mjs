@@ -27,7 +27,8 @@ function fixture(t) {
   const stores = { one: createStore({ root, projectRoot: one, stateRoot }), two: createStore({ root, projectRoot: two, stateRoot }) }
   const service = (store, options = {}) => { const value = createService({ store, env: {}, adapters: manual, ...options }); services.push(value); return value }
   const tab = { id: LAUNCH, conversationId: LAUNCH, runtime: 'claude', profileHome: '/profile-a', endpoint: '/private/socket-a', clientPid: 100, clientStart: 'birth' }
-  return { dir, root, stateRoot, env, cli, stores, service, tab }
+  const records = () => { try { return JSON.parse(fs.readFileSync(path.join(stateRoot, 'handoffs.json'), 'utf8')).projects } catch { return {} } }
+  return { dir, root, stateRoot, env, cli, stores, service, tab, records }
 }
 const ids = rows => rows.map(row => row.id).sort()
 
@@ -127,8 +128,9 @@ test('handoff: post refuses the names and points to the successor; owner follows
   const [owner] = f.cli('owner', 'Lane')
   assert.equal(owner.status, 'closed_itself'); assert.equal(owner.holder, null)
   assert.deepEqual(owner.chain.map(step => [step.name, step.to]), [['Lane', 'Next'], ['Next', null]])
-  // A session joining under Next again ends Next's record; Lane now points to it.
+  // The session under Next coming back ends Next's record; Lane now points to it.
   one.join({ room: 'room', agent: 'Next', session: { id: 'next', runtime: 'manual' } })
+  assert.equal(Object.hasOwn(f.records().one ?? {}, 'next'), false)
   const [again] = f.cli('owner', 'Lane')
   assert.equal(again.holder, 'Next'); assert.equal(again.status, 'joined'); assert.deepEqual(again.rooms, ['room'])
   await assert.rejects(lead.call('post', { room: 'room', from: 'Lead', to: 'Lane', message: 'fixture' }), { message: refusal })
@@ -159,6 +161,49 @@ test('handoff: a name that only closed is held as before, a successor under the 
   one.restoreClaude({ session: f.tab, source: 'resume', previousConversationId: LAUNCH }, () => false)
   assert.equal(one.members({ room: 'room' }).some(row => row.agent === 'Tab'), true)
   assert.deepEqual(f.cli('owner', 'Tab')[0].chain, [])
+})
+
+test('handoff: the writing tab rejoining while still open keeps its record; the same participant back after its tab closed ends it', async t => {
+  const f = fixture(t), { one } = f.stores
+  one.createRoom({ room: 'room', title: 'Room' })
+  const lane = { id: 'lane', runtime: 'manual' }
+  one.join({ room: 'room', agent: 'Lane', session: lane })
+  const lead = f.service(one)
+  await lead.call('join_room', { room: 'room', agent: 'Lead', session: { id: 'lead', runtime: 'manual' } })
+  f.cli('handoff', '--session', 'lane')
+  // The open tab's own calls rejoin it: the record stays.
+  one.join({ room: 'room', agent: 'Lane', session: lane })
+  assert.equal(Object.hasOwn(f.records().one ?? {}, 'lane'), true)
+  one.deactivateSession('lane')
+  await assert.rejects(lead.call('post', { room: 'room', from: 'Lead', to: 'Lane', message: 'fixture' }), /Lane closed itself on/)
+  // Resumed (a Codex thread, or a Claude tab that rejoins on its next call): the record goes, and
+  // when it later closes normally its mail is held for it again instead of refused.
+  one.join({ room: 'room', agent: 'Lane', session: lane })
+  assert.equal(Object.hasOwn(f.records().one ?? {}, 'lane'), false)
+  one.deactivateSession('lane')
+  const held = await lead.call('post', { room: 'room', from: 'Lead', to: 'Lane', message: 'fixture' })
+  assert.equal(held.delivery.at(-1).reason, 'closed')
+})
+
+test('handoff: two names handed to each other refuse nothing, and mail is held as before', async t => {
+  const f = fixture(t), { one } = f.stores
+  one.createRoom({ room: 'room', title: 'Room' })
+  one.join({ room: 'room', agent: 'Ann', session: { id: 'ann', runtime: 'manual' } })
+  one.join({ room: 'room', agent: 'Bea', session: { id: 'bea', runtime: 'manual' } })
+  const lead = f.service(one)
+  await lead.call('join_room', { room: 'room', agent: 'Lead', session: { id: 'lead', runtime: 'manual' } })
+  f.cli('handoff', '--session', 'ann', '--to', 'Bea'); one.deactivateSession('ann')
+  f.cli('handoff', '--session', 'bea', '--to', 'Ann'); one.deactivateSession('bea')
+  for (const to of ['Ann', 'Bea']) assert.equal((await lead.call('post', { room: 'room', from: 'Lead', to, message: 'fixture' })).delivery.at(-1).reason, 'closed')
+})
+
+test('unread and handoff name a project whose project.json they can not read, instead of reporting nothing there', posixModesOnly, t => {
+  const f = fixture(t), { one } = f.stores
+  one.createRoom({ room: 'room', title: 'Room' })
+  one.join({ room: 'room', agent: 'Me', session: { id: 'me', runtime: 'manual' } })
+  fs.chmodSync(path.join(f.root, one.project, 'project.json'), 0o644)
+  assert.deepEqual(f.cli('unread', '--session', 'me').damaged, [{ project: 'one' }])
+  assert.deepEqual(f.cli('handoff', '--session', 'me'), { recorded: [], damaged: [{ project: 'one' }] })
 })
 
 test('unread --session names a project whose state it can not read, instead of reporting no mail there', posixModesOnly, t => {

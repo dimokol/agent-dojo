@@ -38,7 +38,7 @@ export function recordHandoffs(stateRoot, entries, at = new Date().toISOString()
   }))
 }
 // A join under the name again ends its record. `participant`: only a record this participant did
-// not write (a resumed tab that rejoins clears through the lifecycle, with no participant given).
+// not write (its own still-open tab rejoining keeps it; store.join leaves it out otherwise).
 export function clearHandoffs(stateRoot, project, names, participant) {
   // Checked without the lock first (most joins have nothing to clear), then again under it.
   const wanted = records => names.map(name => String(name).toLowerCase()).filter(name => records && typeof records === 'object' && Object.hasOwn(records, name) &&
@@ -48,13 +48,16 @@ export function clearHandoffs(stateRoot, project, names, participant) {
     update(stateRoot, data => { for (const name of wanted(data.projects[project])) delete data.projects[project][name] })
   } catch { /* A stale record is void once the name is held again. */ }
 }
-// Records from `name` on, following each successor, until a name with no record, a cycle, or a
-// record that no longer applies (live(name, record) says the name is held again). Each step: { name, to, at, kind }.
+// Records from `name` on, following each successor, until a name with no record or a record that
+// no longer applies (live(name, record) says the name is held again). Each step: { name, to, at, kind }.
+// Names handed to each other (A to B, then B to A before anyone joined) have no successor to point
+// to, so a cycle is no record at all and mail is held as before.
 export function handoffChain(records, name, live = () => false) {
   const chain = [], seen = new Set()
   let current = String(name)
   const name_ = /^[A-Za-z0-9._-]{1,64}$/
-  while (records && Object.hasOwn(records, current.toLowerCase()) && !seen.has(current.toLowerCase()) && !live(current, records[current.toLowerCase()])) {
+  while (records && Object.hasOwn(records, current.toLowerCase()) && !live(current, records[current.toLowerCase()])) {
+    if (seen.has(current.toLowerCase())) return []
     seen.add(current.toLowerCase())
     const { name: recorded, to, at, kind } = records[current.toLowerCase()]
     // A record this release could not have written is no record.

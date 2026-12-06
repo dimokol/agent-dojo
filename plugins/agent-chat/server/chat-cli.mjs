@@ -17,6 +17,7 @@ import { distribution } from './distribution.mjs'
 //   chat-cli.mjs handoff --session <id> [--to <name>] [--json]
 //     record that the session handed off to <name>, or closed itself for good without --to. Post
 //     then refuses its names and points to the successor; a later join under a name clears it.
+//     The one command that writes (handoffs.json). Lists under damaged any project it couldn't read.
 // Exit 0 with the answer, 2 for a usage error, 1 when the lookup itself failed (callers: unknown).
 const USAGE = 'usage: chat-cli.mjs unread --session <id> [--json] | owner <name> [--project <p>] [--json] | handoff --session <id> [--to <name>] [--json]'
 function options(argv) {
@@ -57,12 +58,13 @@ export function run(argv, { env = process.env } = {}) {
   if (command === 'handoff' && !positional.length) {
     if (flags.to !== undefined) identifier(flags.to, 'to')
     const to = flags.to ?? null
-    const held = sessionNames({ root, stateRoot, session: sessionId(flags.session) })
+    const { held, damaged } = sessionNames({ root, stateRoot, session: sessionId(flags.session) })
     // A successor under the same name takes it over as today: that name gets no record.
     const entries = held.flatMap(({ project, names, participants }) => names.filter(name => !to || name.toLowerCase() !== to.toLowerCase()).map(name => ({ project, name, to, by: participants })))
     const recorded = recordHandoffs(stateRoot, entries).map(({ by, ...row }) => row)
-    if (flags.json) return JSON.stringify({ recorded }, null, 2)
-    return recorded.length ? recorded.map(row => `${row.project}/${row.name}: ${row.to ? `handed off to ${row.to}` : 'closed itself'}`).join('\n') : 'No names to record.'
+    if (flags.json) return JSON.stringify({ recorded, ...(damaged.length ? { damaged } : {}) }, null, 2)
+    return [recorded.length ? recorded.map(row => `${row.project}/${row.name}: ${row.to ? `handed off to ${row.to}` : 'closed itself'}`).join('\n') : 'No names to record.',
+      ...(damaged.length ? [`Unreadable, names there not recorded: ${damaged.map(row => row.room ? `${row.project}/${row.room}` : row.project).join(', ')}`] : [])].join('\n')
   }
   throw Object.assign(new Error(USAGE), { usage: true })
 }
