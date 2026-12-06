@@ -4,7 +4,8 @@ import { isBroadcast, readState, wakes } from './message-policy.mjs'
 import { recipientStates } from './read-index.mjs'
 
 const seenStatuses = new Set(['delivered', 'acked', 'received', 'handled'])
-const statusRank = ['joined', 'not_in_room', 'closed', 'left', 'never_joined']
+// 'unopened': the tab came back after a VS Code relaunch and resumes when opened (unopened-tabs.mjs).
+const statusRank = ['joined', 'not_in_room', 'unopened', 'closed', 'left', 'never_joined']
 const byName = (a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()) || String(a.participant_id).localeCompare(String(b.participant_id))
 const rowsOf = rs => [...Object.values(rs?.members ?? {}), ...Object.values(rs?.retired_members ?? {})]
 
@@ -27,13 +28,18 @@ function memberStatus(member) {
   if (member.left_reason === 'explicit') return 'left'
   return member.left_reason ? 'closed' : 'never_joined'
 }
-function roomStatus(rs, participantId, joinedElsewhere = new Set()) {
+function roomStatus(rs, participantId, joinedElsewhere = new Set(), isUnopened = () => false) {
   if (!participantId) return 'never_joined'
   const member = Object.values(rs.members).find(row => row.participant_id === participantId)
   // Retired rows belong to a closed owner whose name was explicitly taken over.
-  const status = member ? memberStatus(member) : Object.values(rs.retired_members ?? {}).some(row => row.participant_id === participantId) ? 'closed' : 'never_joined'
+  const status = member ? closedOrUnopened(memberStatus(member), member, isUnopened) : Object.values(rs.retired_members ?? {}).some(row => row.participant_id === participantId) ? 'closed' : 'never_joined'
   // A session joined in another room is live: its mail here waits until it joins this room.
   return status === 'never_joined' && joinedElsewhere.has(participantId) ? 'not_in_room' : status
+}
+// A closed row whose session has an unopened tab waiting reads 'unopened'. A throwing check reads closed.
+function closedOrUnopened(status, member, isUnopened) {
+  if (status !== 'closed') return status
+  try { return isUnopened(member.session) === true ? 'unopened' : status } catch { return status }
 }
 const canonicalName = (state, member) => state.participants?.[member.participant_id]?.name ?? member.agent
 // One row per name: a retired owner's mail (a closed name another session took over) counts
@@ -67,8 +73,9 @@ function lastSeen(state, participantId, records) {
 // isLive(member) and isClosed(member) are synchronous: precompute async adapter
 // presence and Claude version verification. Unknown presence (a throw) reads
 // as not wakeable now. A joined member whose tab is definitely gone reads as
-// closed before the next delivery attempt records it.
-export function members(state, room, now, isLive, records, isClosed = () => false) {
+// closed before the next delivery attempt records it, or unopened when
+// isUnopened(session) says a restored tab is waiting to resume it.
+export function members(state, room, now, isLive, records, isClosed = () => false, isUnopened = () => false) {
   const rs = state.rooms?.[room]
   if (!rs) return []
   return Object.values(rs.members).filter(member => memberStatus(member) !== 'never_joined').map(member => {
@@ -79,14 +86,14 @@ export function members(state, room, now, isLive, records, isClosed = () => fals
     }
     const seen = lastSeen(state, member.participant_id, records)
     return { name: canonicalName(state, member), participant_id: member.participant_id ?? null, runtime: member.session.runtime,
-      joined: member.joined && !closed, status: closed ? 'closed' : memberStatus(member), wakeable: live,
+      joined: member.joined && !closed, status: closedOrUnopened(closed ? 'closed' : memberStatus(member), member, isUnopened), wakeable: live,
       last_seen: seen === null ? null : new Date(seen).toISOString(), last_seen_age: seen === null ? null : formatAge(now - seen) }
   }).sort(byName)
 }
 
 // records(room) returns that room's canonical records with cursors. Messages
 // never touch the state file, so unowned addressees and legacy proof need them.
-export function unreadReport(state, now, records) {
+export function unreadReport(state, now, records, isUnopened = () => false) {
   const groups = new Map(), unknown = new Map(), damaged_rooms = []
   let orphanCount = 0, orphanOldest = null
   const joinedElsewhere = new Set(Object.values(state.rooms).flatMap(rs => Object.values(rs.members).filter(row => row.joined).map(row => row.participant_id)))
@@ -105,11 +112,11 @@ export function unreadReport(state, now, records) {
         if (!['unread', 'delivered'].includes(row.read_state)) continue
         const { key, name, participant_id } = groupOf(state, row)
         const group = groups.get(key) ?? { name, participant_id, rooms: new Map() }
-        const status = roomStatus(rs, participant_id, joinedElsewhere)
+        const status = roomStatus(rs, participant_id, joinedElsewhere, isUnopened)
         const entry = group.rooms.get(room) ?? { room, status, unread: 0, delivered: 0, at: null }
         entry[row.read_state]++; entry.at = older(entry.at, at)
         group.rooms.set(room, entry); groups.set(key, group)
-        if (row.read_state === 'unread' && !['joined', 'not_in_room'].includes(status) && !isBroadcast(message.to)) { orphanCount++; orphanOldest = older(orphanOldest, at) }
+        if (row.read_state === 'unread' && !['joined', 'not_in_room', 'unopened'].includes(status) && !isBroadcast(message.to)) { orphanCount++; orphanOldest = older(orphanOldest, at) }
       }
     }
   }
@@ -141,10 +148,12 @@ export function sessionUnread(state) {
 }
 
 const joinedIds = state => new Set(Object.values(state.rooms).flatMap(rs => Object.values(rs.members).filter(row => row.joined).map(row => row.participant_id)))
-// Why mail for a name not joined in this room waits: its tab closed, or the name is elsewhere,
-// left or never joined. A name joined in another room is a live tab, so not closed.
-export function absentReason(state, rs, participantId, joined = joinedIds(state)) {
-  return !joined.has(participantId) && roomStatus(rs ?? { members: {} }, participantId) === 'closed' ? 'closed' : 'not_in_room'
+// Why mail for a name not joined in this room waits: its tab closed or is not opened yet, or the
+// name is elsewhere, left or never joined. A name joined in another room is a live tab, so not closed.
+export function absentReason(state, rs, participantId, joined = joinedIds(state), isUnopened = () => false) {
+  if (joined.has(participantId)) return 'not_in_room'
+  const status = roomStatus(rs ?? { members: {} }, participantId, new Set(), isUnopened)
+  return status === 'closed' || status === 'unopened' ? status : 'not_in_room'
 }
 
 // 2.0.0 to 2.0.2 stored every transport outcome as status notified plus an error text, success
@@ -161,7 +170,7 @@ export function receiptView(receipt) {
 
 // The sender's view of mail it sent: per message, per recipient, the delivery state and read state.
 // A receipt written by an older release has no state; its status decides.
-export function sentReport(state, room, participantId, records, limit = 20) {
+export function sentReport(state, room, participantId, records, limit = 20, isUnopened = () => false) {
   const rs = state.rooms[room]
   if (!rs || !participantId) return []
   const joined = joinedIds(state)
@@ -175,7 +184,7 @@ export function sentReport(state, room, participantId, records, limit = 20) {
     else if (receipt?.status === 'notified' && receipt.state !== 'held') view = { state: receipt.state ?? (row.session.runtime === 'codex' ? 'queued' : 'rung') }
     else if (receipt?.status === 'notified') view = held(receipt.reason)
     else if (receipt?.status === 'dispatching') view = held(receipt.state === 'held' ? receipt.reason : 'ringing')
-    else if (!row?.joined) view = held(absentReason(state, rs, entry.participant_id, joined))
+    else if (!row?.joined) view = held(absentReason(state, rs, entry.participant_id, joined, isUnopened))
     else view = held(receipt?.state === 'held' ? receipt.reason : wakes(message) ? 'waiting' : 'no_wake')
     return { agent: entry.agent, ...view, read_state: entry.read_state }
   }) }))

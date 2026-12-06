@@ -1,4 +1,5 @@
 import { wakes, readState } from './message-policy.mjs'
+import { unopenedDetail } from './unopened-tabs.mjs'
 // Short words for the sender when a ring is held for a reason it can act on or wait out.
 const heldDetail = {
   budget: 'Ring cap reached (30 per agent in a room, 120 per project, per 10 minutes). The mail waits; the next post or read after that rings it.',
@@ -66,10 +67,12 @@ export function createController({ store, adapters, dispatchTimeoutMs = 20_000, 
         // Uncertain writes are not retried automatically: they stay dispatching under their claim,
         // which holds back further rings like a notified one. A receiver can still fetch and ack.
         // An explicit retry can duplicate a doorbell, never a canonical message ID.
-        const result = view(outcome)
+        let result = view(outcome)
+        // A dead process whose restored tab isn't opened yet: say so, so the sender doesn't take it for gone.
+        if (outcome.offline && result.reason === 'closed') try { if (store.isUnopened?.(member.session)) result = { state: 'held', reason: 'unopened', detail: unopenedDetail } } catch {}
         try {
           const status = outcome.attempted === false ? 'pending' : result.state === 'held' ? 'dispatching' : 'notified'
-          const updated = store.updateDelivery({ ...identity, message_ids: ids, expected_claim_id: claimId, status, outcome: { ...result, detail: result.state === 'held' ? outcome.detail : undefined }, release_claim: outcome.attempted === false })
+          const updated = store.updateDelivery({ ...identity, message_ids: ids, expected_claim_id: claimId, status, outcome: { ...result, detail: result.state === 'held' ? (result.reason === 'unopened' ? result.detail : outcome.detail) : undefined }, release_claim: outcome.attempted === false })
           if (outcome.offline && updated.length) store.deactivateSession(member.session.id, member.session)
         } catch {
           // Membership may have left while native I/O was active. Claimed records remain durable.
