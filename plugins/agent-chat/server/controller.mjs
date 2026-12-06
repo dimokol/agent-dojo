@@ -1,5 +1,5 @@
-import { wakes, readState } from './message-policy.mjs'
-import { unopenedDetail } from './unopened-tabs.mjs'
+import { wakes, readState, isBroadcast } from './message-policy.mjs'
+import { unopenedDetail, unopenedRequestedDetail } from './unopened-tabs.mjs'
 // Short words for the sender when a ring is held for a reason it can act on or wait out.
 const heldDetail = {
   budget: 'Ring cap reached (30 per agent in a room, 120 per project, per 10 minutes). The mail waits; the next post or read after that rings it.',
@@ -69,7 +69,14 @@ export function createController({ store, adapters, dispatchTimeoutMs = 20_000, 
         // An explicit retry can duplicate a doorbell, never a canonical message ID.
         let result = view(outcome)
         // A dead process whose restored tab isn't opened yet: say so, so the sender doesn't take it for gone.
-        if (outcome.offline && result.reason === 'closed') try { if (store.isUnopened?.(member.session)) result = { state: 'held', reason: 'unopened', detail: unopenedDetail } } catch {}
+        // Direct mail asks Terminal Resume to resume that tab; a broadcast never does, so one urgent
+        // post to a room of unopened lanes can't start them all.
+        if (outcome.offline && result.reason === 'closed') try {
+          if (store.isUnopened?.(member.session)) {
+            const asked = pending.some(message => !isBroadcast(message.to)) && store.requestResume?.(member.session) !== 'unavailable'
+            result = { state: 'held', reason: 'unopened', detail: asked ? unopenedRequestedDetail : unopenedDetail }
+          }
+        } catch {}
         try {
           const status = outcome.attempted === false ? 'pending' : result.state === 'held' ? 'dispatching' : 'notified'
           const updated = store.updateDelivery({ ...identity, message_ids: ids, expected_claim_id: claimId, status, outcome: { ...result, detail: result.state === 'held' ? (result.reason === 'unopened' ? result.detail : outcome.detail) : undefined }, release_claim: outcome.attempted === false })

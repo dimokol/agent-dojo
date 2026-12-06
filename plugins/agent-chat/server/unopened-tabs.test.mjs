@@ -14,7 +14,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { members, absentReason, unreadReport } from './chat-queries.mjs'
-import { readUnopened, unopenedSnapshot, unopenedDir } from './unopened-tabs.mjs'
+import { spawnSync } from 'node:child_process'
+import { readUnopened, unopenedSnapshot, unopenedDir, resumeRequestsDir } from './unopened-tabs.mjs'
 
 const NOW = Date.parse('2026-11-30T06:00:00Z')
 const pid = name => createHash('sha256').update(name).digest('hex')
@@ -78,7 +79,7 @@ test('mail held for an unopened lane says so, and is not counted as mail to a cl
 })
 
 test('reader: only live windows count, bad files are skipped, codex threads are keyed apart', () => {
-  const dead = 999999
+  const dead = spawnSync(process.execPath, ['-e', '']).pid // exited and reaped
   const dir = folder({
     ...window(process.pid, [{ kind: 'claude', sessionId: LANE.toUpperCase() }, { kind: 'codex', sessionId: CODEX }, { kind: 'claude', sessionId: 'not-a-uuid' }]),
     ...window(dead, [{ kind: 'claude', sessionId: GONE }]),
@@ -100,6 +101,15 @@ test('reader: a missing folder means no unopened tabs', () => {
 })
 
 test('folder sits next to Terminal Resume spawn state on each platform', () => {
-  assert.equal(unopenedDir('/Users/u', 'darwin'), path.join('/Users/u', 'Library', 'Application Support', 'terminal-resume', 'unopened'))
-  assert.equal(unopenedDir('C:\\Users\\u', 'win32'), path.join('C:\\Users\\u', 'AppData', 'Local', 'terminal-resume', 'unopened'))
+  assert.equal(unopenedDir('/Users/u', 'darwin'), '/Users/u/Library/Application Support/terminal-resume/unopened')
+  assert.equal(unopenedDir('C:\\Users\\u', 'win32'), 'C:\\Users\\u\\AppData\\Local\\terminal-resume\\unopened')
+  assert.equal(resumeRequestsDir('C:\\Users\\u', 'win32'), 'C:\\Users\\u\\AppData\\Local\\terminal-resume\\resume-requests')
+})
+
+test('reader: a pile of dead windows\' files does not hide a live one', () => {
+  const files = {}
+  for (let pid = 100000; pid < 100100; pid++) Object.assign(files, window(pid, [{ kind: 'claude', sessionId: GONE }]))
+  Object.assign(files, window(process.pid, [{ kind: 'claude', sessionId: LANE }]))
+  const found = readUnopened({ dir: folder(files), exists: p => p === process.pid })
+  assert.deepEqual([...found.claude], [LANE])
 })

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import './runtime.mjs'
-import { unopenedSnapshot, unopenedDir as defaultUnopenedDir, unopenedDetail } from './unopened-tabs.mjs'
+import { unopenedSnapshot, unopenedDir as defaultUnopenedDir, resumeRequestsDir, requestResume, unopenedDetail, unopenedRequestedDetail } from './unopened-tabs.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
@@ -682,7 +682,9 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
             if (!isBroadcast(to) && !remote.length && !delivery.some(row => row.agent?.toLowerCase() === current.toLowerCase()) &&
                 !store.members({ room: args.room }).some(member => member.agent.toLowerCase() === current.toLowerCase())) {
               const absent = store.absentReason({ room: args.room, name: to })
-              delivery.push({ ...(absent === 'unopened' ? { agent: current, state: 'held', reason: 'unopened', detail: unopenedDetail }
+              // fyi mail waits for the tab; direct mail that would ring asks for it to resume.
+              const asked = absent === 'unopened' && args.fyi !== true && store.requestResumeFor({ room: args.room, name: to }) !== 'unavailable'
+              delivery.push({ ...(absent === 'unopened' ? { agent: current, state: 'held', reason: 'unopened', detail: asked ? unopenedRequestedDetail : unopenedDetail }
                 : absent === 'closed'
                 ? { agent: current, state: 'held', reason: 'closed', detail: 'Its tab closed; the mail waits until that name is back in this room.' }
                 : { agent: current, state: 'held', reason: 'not_in_room', detail: 'Not in this room now (left, elsewhere or never joined); the mail waits until that name is back in it.' }),
@@ -811,9 +813,11 @@ export async function openConnection({ env = process.env, proc = ownProcess(), s
   let scope
   try { scope = await scopeOf(proc.cwd, { strict: true, timeoutMs: 10_000 }) } catch { scope = await scopeOf(proc.cwd, { strict: true, timeoutMs: 10_000 }) }
   // Tabs Terminal Resume restored but that are not opened yet read 'unopened' instead of closed.
+  // Direct mail to such a lane asks Terminal Resume to resume its tab (wake on mail).
   const unopenedDir = env.AGENT_CHAT_UNOPENED_DIR || defaultUnopenedDir()
+  const requestsDir = env.AGENT_CHAT_RESUME_REQUESTS_DIR || resumeRequestsDir()
   const store = createStore({ root, projectRoot: scope, stateRoot: env.AGENT_CHAT_STATE_ROOT || path.join(os.homedir(), '.local', 'state', 'agent-chat'),
-    unopened: () => unopenedSnapshot({ dir: unopenedDir }) })
+    unopened: () => unopenedSnapshot({ dir: unopenedDir }), requestResume: session => requestResume(session, { dir: requestsDir }) })
   const adapters = createAdapters({ stateRoot: store.stateRoot, verifiedClaudeVersion: (version, options) => isVerifiedVersion(version, { ...options, env: versionEnv(env) }),
     wake: wakeMode(env), wakeDir: defaultWakeDir(env) })
   if (wakeMode(env) === 'hook') sweepWakeFilesSoon(env)

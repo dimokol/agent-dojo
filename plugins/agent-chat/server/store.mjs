@@ -36,7 +36,7 @@ function validatePost({ room, from, to = 'all', channel = 'main', message, reply
 
 // unopened() returns a predicate over a member's session: true when a tab Terminal Resume restored
 // is waiting to resume it (unopened-tabs.mjs). Each query takes one fresh read, outside the lock.
-export function createStore({ root: givenRoot, projectRoot, stateRoot = path.join(givenRoot, '.runtime'), now = Date.now, unopened = () => () => false }) {
+export function createStore({ root: givenRoot, projectRoot, stateRoot = path.join(givenRoot, '.runtime'), now = Date.now, unopened = () => () => false, requestResume = () => 'unavailable' }) {
   const unopenedNow = () => { try { return unopened() } catch { return () => false } }
   const root = canonicalRoot(givenRoot)
   ensureDirectory(stateRoot)
@@ -510,6 +510,15 @@ export function createStore({ root: givenRoot, projectRoot, stateRoot = path.joi
     },
     // True when a restored tab is waiting to resume this session (not opened yet).
     isUnopened(session) { return unopenedNow()(session) === true },
+    // Wake on mail: ask Terminal Resume to resume this unopened session's tab.
+    requestResume(session) { try { return requestResume(session) } catch { return 'unavailable' } },
+    // The same for a name not joined in the room: its row there names the session.
+    requestResumeFor({ room, name }) {
+      identifier(room, 'room'); identifier(name, 'agent')
+      const session = transact(state => { const id = owner(state, name)?.id; return id ? Object.values(state.rooms[room]?.members ?? {}).find(row => row.participant_id === id)?.session ?? null : null })
+      if (!session || unopenedNow()(session) !== true) return 'unavailable'
+      try { return requestResume(session) } catch { return 'unavailable' }
+    },
     deactivateSession(sessionId, expected = {}, reason = 'session_closed') {
       return transact(state => {
         for (const rs of Object.values(state.rooms)) for (const member of Object.values(rs.members)) {
