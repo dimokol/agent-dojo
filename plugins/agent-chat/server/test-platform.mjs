@@ -16,6 +16,10 @@ export const socketOnly = { skip: WIN && 'socket wake mode and Unix sockets are 
 export const posixModesOnly = { skip: WIN && 'POSIX mode bits are macOS-only; Windows privacy is the folder ACL' }
 // ps, lsof and /bin/sh stand-ins drive the macOS presence checks; Windows asks agent-chat-win.exe.
 export const psOnly = { skip: WIN && 'ps and lsof presence checks are macOS-only' }
+// The macOS install flow, for the PC's install tests; Windows has its own install tests.
+export const macInstallOnly = { skip: WIN && 'the macOS install flow; windows-install.test.mjs covers Windows' }
+// Tests that run the prompt guard through /bin/sh, which Windows lacks.
+export const posixShOnly = { skip: WIN && 'runs the prompt guard through /bin/sh, which Windows lacks' }
 
 // Can this account make symlinks? Non-admin Windows without Developer Mode can't (EPERM); admin
 // CI can, so those tests still run there.
