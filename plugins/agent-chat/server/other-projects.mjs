@@ -21,9 +21,10 @@ export function projects({ root, stateRoot, current, damaged = [] }) {
       const owner = meta?.project_root
       if (typeof owner !== 'string') { damaged.push({ project: entry.name }); return [] }
       // raw: the same read that throws when the state can't be read (null when there is none).
-      const raw = () => readJson(path.join(stateRoot, 'projects', projectStateKey(root, owner), 'state.json'), null)
+      const stateFile = path.join(stateRoot, 'projects', projectStateKey(root, owner), 'state.json')
+      const raw = () => readJson(stateFile, null)
       const state = () => { try { return raw() } catch { return null } }
-      return [{ project: entry.name, dir, state, raw }]
+      return [{ project: entry.name, dir, projectRoot: owner, stateFile, state, raw }]
     } catch { damaged.push({ project: entry.name }); return [] }
   })
 }
@@ -53,7 +54,8 @@ export function nameElsewhere({ root, stateRoot, current, name }) {
       const local = Object.values(rs.members ?? {}).filter(row => lower(row.agent) === wanted)
       const remote = Object.values(rs.remote_members ?? {}).filter(row => lower(row.alias) === wanted)
       const all = [...local, ...remote]
-      return all.length ? [{ project, room, joined: all.some(row => row.joined) }] : []
+      // local: joined by a session on this machine, not only by one on another device.
+      return all.length ? [{ project, room, joined: all.some(row => row.joined), local: local.some(row => row.joined) }] : []
     }))
   return rows.sort((a, b) => Number(b.joined) - Number(a.joined))
 }
