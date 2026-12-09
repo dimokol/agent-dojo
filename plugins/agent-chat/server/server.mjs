@@ -254,7 +254,12 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
       if (!rows.length) throw new Error(`${to} is not joined in any room of project ${args.project}. Nothing was sent.`)
       return { project: args.project, room: pickRoom(rows, args.room) }
     }
-    if (args.project === store.project) return null
+    // This project named: a name never seen here may be in the other device's copy of it. A shared
+    // room spans both copies, so its mail stays there.
+    if (args.project === store.project) {
+      try { if (store.sharedRoom(args.room)) return null } catch { return null }
+      return nameKnownHere(to) ? null : directRoute(to, { project: args.project, closed: true })
+    }
     // A reply to mail that came from another project, or another device, goes back there.
     if (args.reply_to) {
       let origin
@@ -897,7 +902,7 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
               delivery.push({ ...(store.absentReason({ room: args.room, name: to }) === 'closed'
                 ? { agent: current, state: 'held', reason: 'closed', detail: 'Its tab closed; the mail waits until that name is back in this room.' }
                 : nameKnownHere(to) ? { agent: current, state: 'held', reason: 'not_in_room', detail: 'Not in this room now (left, elsewhere or never joined); the mail waits until that name is back in it.' }
-                : { agent: current, state: 'held', reason: 'not_yet_in_project', detail: `Nobody named ${to} has joined any room in this project (${store.project}) yet; the mail waits until a session joins under that name. Rooms are per project.${closedThere(to)}` }),
+                : { agent: current, state: 'held', reason: 'not_yet_in_project', detail: `Nobody named ${to} has joined any room in this project (${store.project}) yet; the mail waits until a session joins under that name. Rooms are per project.${store.sharedRoom(args.room) ? '' : closedThere(to)}` }),
                 ...(renamed ? { note: `sent to ${current} (renamed from ${to})` } : {}) })
           } catch { delivery = [{ agent: null, state: 'held', reason: 'not_run', detail: 'Delivery did not run; the post is stored and is routed on the next post or read in this room.' }] }
           return { ...result, ...naming, delivery, ...(delivery.some(row => row.state !== 'held') ? { note: senderNote } : {}) }

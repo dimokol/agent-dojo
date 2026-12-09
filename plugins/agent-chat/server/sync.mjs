@@ -387,6 +387,7 @@ export function createSync({ stateRoot, chatRoot, now = Date.now, retryMs = 30_0
         const text = String(error.message).slice(0, 200)
         if (text !== lastError) { audit(`sync paused: ${text}`); log(`sync: ${text}`); lastError = text }
         hubDown = true
+        namesSent = null   // the hub may come back as a newer one, which keeps more of each row
         await sleep(backoff); backoff = Math.min(30_000, backoff * 2)
       }
     }

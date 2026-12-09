@@ -74,7 +74,7 @@ async function world(t, { drainWaitS = 1 } = {}) {
     services.push(service)
     return { store, service }
   })()
-  return { hubDir, devices }
+  return { hubDir, hub, devices }
 }
 const join = async (p, agent, room) => {
   if (!p.store.listRooms().some(row => row.room === room)) await p.service.call('create_room', { room, title: room })
@@ -476,4 +476,39 @@ test('a project blocked on this device stops only that project: the rest keeps s
   assert.ok(!secret.store.listRooms().length)
   cli('unblock')
   await until(() => secret.store.listRooms().some(row => row.room === 'ops'), 'the room after the unblock')
+})
+
+test("the sender's own project given: the name's session in the other device's copy of it gets the mail", { timeout: 30_000 }, async t => {
+  const { devices: { mac, pc } } = await world(t)
+  await join(mac.desk, 'Lead', 'lounge'); await join(mac.desk, 'Local', 'lounge')
+  const garden = pc.addProject('garden')
+  await join(pc.desk, 'Open', 'work'); await join(garden, 'Open', 'work')
+  await join(pc.desk, 'Closed', 'work'); await pc.desk.service.call('leave_room', { room: 'work', agent: 'Closed' })
+  await join(pc.desk, 'Local', 'work')
+  await until(() => mac.sync.directory('Open').length === 2 && mac.sync.directory('Closed').some(row => !row.joined) && mac.sync.directory('Local').length, 'directory loaded')
+  const post = (to, project) => mac.desk.service.call('post', { room: 'lounge', from: 'Lead', to, project, message: 'fixture' })
+  await assert.rejects(post('Open'), /pass project to choose/)
+  for (const to of ['Open', 'Closed']) {
+    const sent = await post(to, 'desk')
+    assert.equal(sent.device, 'pc'); assert.equal(sent.project, 'desk')
+  }
+  await until(() => pc.desk.store.history({ room: 'work' }).length === 2, 'both filed')
+  assert.equal((await post('Local', 'desk')).device, undefined, 'a name here stays here')
+  assert.equal((await post('Nobody', 'desk')).delivery[0].reason, 'not_yet_in_project')
+})
+
+test('a hub restart gets every device to send its names again', { timeout: 30_000 }, async t => {
+  const { hubDir, hub, devices: { mac } } = await world(t)
+  await join(mac.desk, 'Lead', 'lounge')
+  const id = loadDevice(mac.stateRoot).id, file = path.join(hubDir, 'names.json')
+  const rows = () => { try { return JSON.parse(fs.readFileSync(file, 'utf8'))[id]?.names ?? [] } catch { return [] } }
+  await until(() => rows().some(row => row.alias === 'Lead'), 'names on the hub')
+  await hub.running.close()
+  // As an older hub stored them: without the origins.
+  const names = JSON.parse(fs.readFileSync(file, 'utf8'))
+  for (const row of names[id].names) delete row.origin
+  fs.writeFileSync(file, JSON.stringify(names), { mode: 0o600 })
+  hub.running = serveHub({ dir: hubDir, listen: [{ host: '127.0.0.1', port: hub.port }] })
+  await hub.running.ready
+  await until(() => rows().some(row => row.origin === 'github.com/dimokol/desk'), 'names sent again')
 })
