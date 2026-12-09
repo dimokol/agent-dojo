@@ -209,7 +209,7 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
     if (!others.has(project)) {
       const projectRoot = projectRootOf({ root: store.root, project })
       if (!projectRoot) throw new Error(`project ${project} was not found. Nothing was sent.`)
-      const other = createStore({ root: store.root, projectRoot, stateRoot: store.stateRoot })
+      const other = createStore({ root: store.root, projectRoot, stateRoot: store.stateRoot, ...store.unopenedHooks })
       others.set(project, { store: other, controller: createController({ store: other, adapters }) })
     }
     return others.get(project)
@@ -289,11 +289,16 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
       delivery = deliveryView(await other.controller.dispatch(route.room))
       // It can be back by now (a Codex thread the dispatch found alive): then this is no held mail.
       if (held && other.store.members({ room: route.room }).some(member => member.agent.toLowerCase() === args.to.toLowerCase())) held = undefined
-      if (held) delivery.push({ agent: args.to, state: 'held', reason: held, detail: held === 'left' ? `It left room ${route.room}; the mail waits until that name is back in it.`
+      // A closed name whose restored tab isn't opened yet: as in its own project, mail that would ring asks for the tab.
+      if (held === 'closed' && other.store.absentReason({ room: route.room, name: args.to }) === 'unopened') {
+        held = 'unopened'
+        const asked = args.fyi !== true && other.store.requestResumeFor({ room: route.room, name: args.to }) !== 'unavailable'
+        delivery.push({ agent: args.to, state: 'held', reason: held, detail: asked ? unopenedRequestedDetail : unopenedDetail })
+      } else if (held) delivery.push({ agent: args.to, state: 'held', reason: held, detail: held === 'left' ? `It left room ${route.room}; the mail waits until that name is back in it.`
         : `Its tab closed; the mail waits in room ${route.room} until that name is back in it.` })
     } catch { delivery = [{ agent: args.to, state: 'held', reason: 'not_run', detail: 'Delivery did not run; the post is stored and is routed on the next post or read in that room.' }] }
     const at = `room ${route.room} under project ${route.project}`
-    const went = !held ? `this went to ${at}, where ${args.to} is joined` : `${held === 'left' ? `it left ${at}` : `its tab in ${at} closed`}, so this is held there until it is back`
+    const went = !held ? `this went to ${at}, where ${args.to} is joined` : `${held === 'left' ? `it left ${at}` : held === 'unopened' ? `its tab in ${at} isn't opened yet` : `its tab in ${at} closed`}, so this is held there until it is back`
     return { ...result, project: route.project, route_note: `${args.to} is not in ${store.project}; ${went}. A reply comes back to you here.`,
       delivery, ...(delivery.some(row => row.state !== 'held') ? { note: senderNote } : {}) }
   }

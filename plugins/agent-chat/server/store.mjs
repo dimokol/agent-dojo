@@ -535,6 +535,8 @@ export function createStore({ root: givenRoot, projectRoot, stateRoot = path.joi
         return { room, agent: member.agent }
       })
     },
+    // The unopened-tab hooks this store was given, for a store opened on another project.
+    unopenedHooks: { unopened, requestResume },
     // True when a restored tab is waiting to resume this session (not opened yet).
     isUnopened(session) { return unopenedNow()(session) === true },
     // Wake on mail: ask Terminal Resume to resume this unopened session's tab.
