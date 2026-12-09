@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createStore } from './store.mjs'
-import { createService } from './server.mjs'
+import { createService, ALLOWED_ERROR } from './server.mjs'
 
 // 2026-12-07: Checklist posted the author's answers to task8e-marks in pc-desk, but that lane was
 // joined only in tsabuka. The mail was held as not_in_room with no ring, and sat unread for three
@@ -46,9 +46,14 @@ test('direct mail to a name joined only in another room of the project is refuse
   const f = await fixture(t)
   const before = f.lines('pc-desk')
   await assert.rejects(f.checklist.service.call('post', { room: 'pc-desk', from: 'Checklist', to: 'task8e-marks', message: 'answers' }), { message: REFUSAL })
+  assert.match(REFUSAL, ALLOWED_ERROR, 'the refusal reaches the client word for word')
   // fyi mail would sit unread just the same, so it is refused too.
   await assert.rejects(f.checklist.service.call('post', { room: 'pc-desk', from: 'Checklist', to: 'task8e-marks', message: 'answers', fyi: true }), { message: REFUSAL })
   assert.equal(f.lines('pc-desk'), before)
+})
+
+test('the refusal lists several rooms in a form that reaches the client', () => {
+  assert.match("a isn't in room b; it's joined in c, d-1. Post there. Nothing was sent.", ALLOWED_ERROR)
 })
 
 test('the refusal matches the name in any case and lists every room it is joined in', async t => {

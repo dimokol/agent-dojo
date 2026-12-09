@@ -272,6 +272,10 @@ How it works:
   prefix, an owner (`github.com/<owner>`) or one repo: it can't follow, make, join or post to
   rooms there, and the hub never sends it their events. `unblock` lifts it; `devices` lists
   blocks. It takes effect without restarting the hub.
+- A post to a name joined only on another paired device goes there as direct mail through the hub,
+  in any project, and a reply comes back the same way. A post in a shared room stays in that room;
+  pass `project` to send it to a session elsewhere. Each device sends the hub its sessions' names,
+  project folder names, git origins and handoffs, never text. A block covers direct mail too.
 - `members` shows each session's device. A post to a session on another device says whether
   that device polled the hub in the last 90 seconds (`sent`) or not (`queued`).
 
