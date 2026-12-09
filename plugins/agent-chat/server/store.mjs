@@ -407,6 +407,33 @@ export function createStore({ root: givenRoot, projectRoot, stateRoot = path.joi
         return true
       }))
     },
+    // Direct mail from a session on another device (sync.mjs), filed in the room where `to` is.
+    // It keeps from_project and from_device, so a reply goes back through the hub.
+    importDirect(room, { device, deviceName, seq, envelope }) {
+      identifier(room, 'room')
+      const message = cleanRemoteText(envelope.body?.plain ?? '')
+      let validated
+      try { validated = validatePost({ room, from: envelope.from, to: envelope.to, message: message.trim() ? message : '(empty message)', reply_to: envelope.reply_to ?? undefined, fyi: envelope.fyi, from_project: envelope.from_project }) }
+      catch (error) { throw Object.assign(new Error(`remote message refused: ${error.message}`), { code: 'CHAT_REMOTE_INVALID' }) }
+      if (isBroadcast(validated.to)) throw Object.assign(new Error('remote message refused: direct mail names one recipient'), { code: 'CHAT_REMOTE_INVALID' })
+      const from_device = String(deviceName ?? device).replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 64) || 'device'
+      materialize()
+      return transact(state => locked(path.join(privateDir, `room-${room}`), () => {
+        if (!roomExists(room)) throw new Error('room does not exist')
+        if (indexed(room).has(envelope.id)) return false
+        const old = records(room), rs = state.rooms[room] ||= { routed_cursor: old.length, members: {} }
+        const local = Object.values(rs.members).find(member => member.agent.toLowerCase() === validated.to.toLowerCase())
+        const ts = typeof envelope.ts === 'string' && !Number.isNaN(Date.parse(envelope.ts)) ? envelope.ts : new Date().toISOString()
+        const record = { from_id: `remote:${device}:${validated.from}`, to_id: local?.participant_id ?? owner(state, validated.to)?.id ?? null, id: envelope.id, ts, from: validated.from, to: validated.to,
+          channel: 'main', reply_to: validated.reply_to ?? null, message: validated.message, ...validated.policy, from_project: validated.from_project, from_device, remote: { device, seq, direct: true } }
+        append(paths(room).log, JSON.stringify(record) + '\n')
+        const current = records(room)
+        for (const member of Object.values(rs.members)) enqueue(state, room, member, current.slice(rs.routed_cursor))
+        rs.routed_cursor = current.length
+        try { append(paths(room).md, `\n### ${record.from} → ${record.to} · ${ts} · id ${record.id} · from ${record.from_project} on ${from_device}\n\n${record.message}\n`) } catch {}
+        return true
+      }))
+    },
     listRooms() {
       return transact(() => (present() ? fs.readdirSync(roomsDir, { withFileTypes: true }) : []).filter((entry) => entry.isDirectory()).flatMap((entry) => {
         let meta

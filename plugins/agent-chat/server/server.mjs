@@ -5,7 +5,7 @@ import path from 'node:path'
 import os from 'node:os'
 import readline from 'node:readline'
 import { fileURLToPath } from 'node:url'
-import { randomUUID } from 'node:crypto'
+import { randomUUID, createHash } from 'node:crypto'
 import { createAdapters, validateSession } from './adapters.mjs'
 import { createController } from './controller.mjs'
 import { tools } from './tools.mjs'
@@ -86,7 +86,7 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
   // What a model needs to read and answer a message. Participant IDs, the broadcast audience,
   // idempotency keys and receipts stay on disk, and default values are left out: on a short
   // message they were most of the tokens.
-  const messageView = ({ message_id, id, ts, from, from_project, to, channel, reply_to, message, fyi, urgent }) => ({ message_id: message_id ?? id, ts, from, ...(from_project ? { from_project } : {}), to,
+  const messageView = ({ message_id, id, ts, from, from_project, from_device, to, channel, reply_to, message, fyi, urgent }) => ({ message_id: message_id ?? id, ts, from, ...(from_project ? { from_project } : {}), ...(from_device ? { from_device } : {}), to,
     ...(channel && channel !== 'main' ? { channel } : {}), ...(reply_to ? { reply_to } : {}), message, ...(fyi ? { fyi } : {}), ...(urgent ? { urgent } : {}) })
   // Per recipient: rung (Claude socket written), queued (Codex) or held with a reason. Only a
   // held row explains itself; a rung or queued one is covered by the post's note.
@@ -213,6 +213,17 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
   }
   const joinedElsewhere = to => { try { return nameElsewhere({ root: store.root, stateRoot: store.stateRoot, current: store.project, name: to }).filter(row => row.joined) } catch { return [] } }
   const pickRoom = (rows, room) => (rows.find(row => row.room.toLowerCase() === String(room).toLowerCase()) ?? rows[0]).room
+  // Direct mail (2026-12-06): a name held only on another device, in any room or project there,
+  // goes through the hub to that device, and a reply comes back the same way. Local rooms win.
+  const directRows = to => { try { return currentSync()?.directory?.(to) ?? [] } catch { return [] } }
+  const directRoute = (to, project) => {
+    let rows = directRows(to)
+    if (project !== undefined) rows = rows.filter(row => row.project === project)
+    if (rows.some(row => row.joined)) rows = rows.filter(row => row.joined)
+    const places = [...new Map(rows.map(row => [`${row.device}/${row.project}`, row])).values()]
+    if (places.length > 1) throw new Error(`${to} is joined in more than one project (${places.slice(0, 3).map(row => `${row.project} on ${row.device_name}`).join(', ')}); pass project to choose. Nothing was sent.`)
+    return places.length ? { direct: true, device: places[0].device, device_name: places[0].device_name, project: places[0].project, joined: places[0].joined } : null
+  }
   const crossRoute = args => {
     const to = args.to
     if (typeof to !== 'string' || isBroadcast(to)) return null
@@ -220,34 +231,67 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
     if (args.project !== undefined) identifier(args.project, 'project')
     if (args.project !== undefined && args.project !== store.project) {
       const rows = joinedElsewhere(to).filter(row => row.project === args.project)
+      if (rows.some(row => row.local)) return { project: args.project, room: pickRoom(rows.filter(row => row.local), args.room) }
+      const direct = directRoute(to, args.project)
+      if (direct) return direct
       if (!rows.length) throw new Error(`${to} is not joined in any room of project ${args.project}. Nothing was sent.`)
       return { project: args.project, room: pickRoom(rows, args.room) }
     }
     if (args.project === store.project) return null
-    try { if (store.sharedRoom(args.room)) return null } catch { return null }
-    // A reply to mail that came from another project goes back there.
+    // A reply to mail that came from another project, or another device, goes back there.
     if (args.reply_to) {
       let origin
       try { origin = store.history({ room: args.room, limit: 10000 }).find(row => (row.message_id ?? row.id) === args.reply_to) } catch {}
+      if (origin?.from_device && origin.from.toLowerCase() === to.toLowerCase()) {
+        const device = String(origin.from_id ?? '').split(':')[1]
+        const row = directRows(to).find(r => r.device === device && r.project === origin.from_project)
+        if (device) return { direct: true, device, device_name: origin.from_device, project: origin.from_project, joined: row ? row.joined : true }
+      }
       if (origin?.from_project && origin.from.toLowerCase() === to.toLowerCase()) {
         const rows = joinedElsewhere(to).filter(row => row.project === origin.from_project)
         if (rows.length) return { project: origin.from_project, room: pickRoom(rows, args.room) }
       }
     }
+    // In a shared room too: a name this project knows (here or on another device) stays here.
     if (nameKnownHere(to)) return null
-    const rows = joinedElsewhere(to)
-    const projects = [...new Set(rows.map(row => row.project))]
+    const rows = joinedElsewhere(to), local = rows.filter(row => row.local)
+    const projects = [...new Set((local.length ? local : rows).map(row => row.project))]
+    if (local.length && projects.length > 1) throw new Error(`${to} is joined in more than one project (${projects.slice(0, 3).join(', ')}); pass project to choose. Nothing was sent.`)
+    if (local.length) return { project: projects[0], room: pickRoom(local, args.room) }
+    const direct = directRoute(to)
+    if (direct) return direct
     if (projects.length > 1) throw new Error(`${to} is joined in more than one project (${projects.slice(0, 3).join(', ')}); pass project to choose. Nothing was sent.`)
     return projects.length ? { project: projects[0], room: pickRoom(rows, args.room) } : null
   }
-  const crossPost = async (args, route) => {
-    // The sender posts under its name in this project, and must be joined here so a reply can reach it.
+  // The sender posts under its name in this project, and must be joined here so a reply can reach it.
+  const senderHere = args => {
     let from = bindings.has(key(args.room, args.from)) ? identity(args.room, args.from).agent : null
     if (!from && nativeSession) {
       const own = store.memberships().find(member => member.joined && participantId(member.session) === participantId(nativeSession))
       from = own?.agent ?? null
     }
     if (!from) throw new Error(`join a room in ${store.project} first, so a reply from ${args.to} can reach you. Nothing was sent.`)
+    return from
+  }
+  const directPost = (args, route) => {
+    const from = senderHere(args)
+    if (typeof args.message !== 'string' || !args.message.trim() || args.message.length > 200_000) throw new Error('message must contain 1 to 200000 characters')
+    if (args.reply_to != null && (typeof args.reply_to !== 'string' || args.reply_to.length > 128)) throw new Error('invalid reply_to')
+    const sync = currentSync()
+    // A retry with the same idempotency_key makes the same message ID, which the hub stores once.
+    const hex = args.idempotency_key ? createHash('sha256').update(`${store.project}\0${from}\0${args.idempotency_key}`).digest('hex') : null
+    const id = hex ? `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}` : randomUUID()
+    sync.queueDirect({ id, from, to: args.to, to_device: route.device, from_project: store.project, ...(route.project ? { project: route.project } : {}),
+      reply_to: args.reply_to ?? null, ts: new Date().toISOString(), ...(args.fyi ? { fyi: true } : {}), body: { plain: args.message } })
+    const delivery = [{ agent: args.to, device: route.device_name, ...(route.joined ? sync.outlook(route.device)
+      : { state: 'held', reason: 'closed', detail: `Its tab on ${route.device_name} is closed; the mail waits there until that name is back.` }) }]
+    return { room: args.room, message_id: id, project: route.project, device: route.device_name,
+      route_note: `${args.to} is on ${route.device_name} (project ${route.project}); this went there through the hub. A reply comes back to you here.`,
+      delivery, ...(delivery.some(row => row.state !== 'held') ? { note: senderNote } : {}) }
+  }
+  const crossPost = async (args, route) => {
+    if (route.direct) return directPost(args, route)
+    const from = senderHere(args)
     const other = otherProject(route.project)
     // The hub takes a shared room's post only from a name held there, so mail from another project
     // would wait in the outbox for good (2026-12-04, a post to PCDesk). A room on this machine where
@@ -255,6 +299,9 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
     const shared = room => { try { return Boolean(other.store.sharedRoom(room)) } catch { return true } }
     if (shared(route.room)) {
       const local = other.store.memberships().filter(row => row.joined && row.agent.toLowerCase() === args.to.toLowerCase() && !shared(row.room)).map(row => ({ room: row.room }))
+      // With none, the name may be held on another device: mail goes there directly.
+      const direct = local.length ? null : directRoute(args.to)
+      if (direct) return directPost(args, direct)
       if (!local.length) throw new Error(`${args.to} is reachable only in shared room ${route.room} of project ${route.project}, and the hub does not carry mail from another project yet; post from a session joined there. Nothing was sent.`)
       route = { ...route, room: pickRoom(local, args.room) }
     }
