@@ -84,7 +84,7 @@ export function startApprovalPage({ stateRoot, chatRoot, port = PAGE_PORT, retry
         if (size > MAX_BODY) return send(413, { error: 'Too large.' })
         if (request.method === 'GET' && request.url === '/') {
           const nonce = crypto.randomBytes(16).toString('base64')
-          return send(200, pageHtml(nonce), { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'` })
+          return send(200, pageHtml(nonce), { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'` })
         }
         const route = routes[`${request.method} ${request.url}`]
         if (!route) return send(404, { error: 'Not found.' })

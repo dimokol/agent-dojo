@@ -3,13 +3,13 @@ const css = `
 :root{color-scheme:light dark;--bg:#f6f6f4;--card:#fff;--text:#1b1c1e;--soft:#585c63;--line:#d4d5d2;--act:#1f5fbf;--on:#fff;--bad:#a8201a;--code:#efefec;font:16px/24px system-ui,sans-serif}
 @media(prefers-color-scheme:dark){:root{--bg:#131416;--card:#1d1f22;--text:#ececec;--soft:#a6abb3;--line:#3b3e44;--act:#8fb8ff;--on:#0d1b33;--bad:#ff9c94;--code:#292c31}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text)}main{max-width:640px;margin:0 auto;padding:24px 16px 48px}
-h1{font-size:24px;line-height:32px;margin:0 0 4px}h2{font-size:20px;line-height:24px;margin:0;overflow-wrap:anywhere}p{margin:0}
-.soft{color:var(--soft);font-size:14px;line-height:20px;overflow-wrap:anywhere}.bad{color:var(--bad)}#note{min-height:24px;margin:12px 0}
+h1{font-size:24px;line-height:32px;margin:0 0 4px}h2{font-size:20px;line-height:24px;margin:0;overflow-wrap:anywhere}p{margin:0;text-wrap:pretty}
+.soft{color:var(--soft);font-size:14px;line-height:20px;overflow-wrap:anywhere}.bad{color:var(--bad)}#note{position:sticky;top:0;z-index:1;min-height:48px;padding:12px 0;background:var(--bg)}
 section{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin:0 0 16px}
 ol{list-style:none;margin:0;padding:0}li{border-top:1px solid var(--line);padding:16px 0}section header{padding-bottom:16px}
-.what{white-space:pre-wrap;overflow-wrap:anywhere}pre{font:14px/20px ui-monospace,monospace;background:var(--code);border-radius:8px;padding:8px 12px;margin:8px 0 0;white-space:pre-wrap;overflow-wrap:anywhere}li .soft{margin-top:8px}
+.what{white-space:pre-wrap;overflow-wrap:anywhere}pre{font:14px/20px ui-monospace,monospace;background:var(--code);border-radius:8px;padding:8px 12px;margin:8px 0 0;white-space:pre-wrap;line-break:anywhere;overflow-wrap:anywhere}li .soft{margin-top:8px}
 button,input{font:inherit;width:100%;min-height:48px;border-radius:8px;border:1px solid var(--act);padding:8px 16px}
-button{background:transparent;color:var(--act);font-weight:600;cursor:pointer}button.main{background:var(--act);color:var(--on)}button:active{opacity:.8}
+button{background:transparent;color:var(--act);font-weight:600;cursor:pointer}button.main{background:var(--act);color:var(--on)}button:active{opacity:.8}@media(min-width:640px){button{width:auto;min-width:160px}}
 input{background:var(--bg);color:var(--text);border-color:var(--soft);margin:4px 0 16px;text-transform:uppercase}
 @media(hover:hover){button:hover{text-decoration:underline}}:focus-visible{outline:3px solid var(--act);outline-offset:2px}
 label{display:block;margin-top:16px;font-weight:600}`
@@ -43,4 +43,4 @@ sorted.forEach((g,n)=>{const s=$('section'),h=$('header'),o=$('ol'),open=g.filte
 if(open.length){const b=$('button',n?'':'main',open.length===1?'Approve':'Approve all '+open.length);b.type='button';b.setAttribute('aria-label',b.textContent+' for '+g[0].name);b.onclick=()=>approve(open);s.append(b)}list.append(s)})}
 async function load(){if(busy)return;try{const s=await api('/api/state');if(busy)return;state=s;document.getElementById('where').textContent='Served by '+s.machine;if(offline){offline=false;say('')}draw()}catch(e){offline=true;say('Can\\u2019t reach the computer. Trying again.',true)}}
 load();setInterval(()=>{if(!document.hidden)load()},5000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)load()})`
-export const pageHtml = nonce => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agent approvals</title><style nonce="${nonce}">${css}</style></head><body><main><h1>Agent approvals</h1><p class="soft" id="where">Loading</p><p id="note" role="status"></p><div id="list"></div></main><script nonce="${nonce}">${js}</script></body></html>`
+export const pageHtml = nonce => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agent approvals</title><link rel="icon" href="data:,"><style nonce="${nonce}">${css}</style></head><body><main><h1>Agent approvals</h1><p class="soft" id="where">Loading</p><p id="note" role="status"></p><div id="list"></div></main><script nonce="${nonce}">${js}</script></body></html>`
