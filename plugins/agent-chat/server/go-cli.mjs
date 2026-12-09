@@ -2,10 +2,11 @@
 // The user's go, from the command line and from hooks.
 //
 //   node go-cli.mjs prompt              UserPromptSubmit hook: "go <name>", "stop <name>" (stdin: hook JSON)
-//   node go-cli.mjs check [class...]    PreToolUse guards: exit 0 when the phone approved this call (stdin: hook JSON)
+//   node go-cli.mjs check [--standing] [class...]    PreToolUse guards: exit 0 when the phone approved this call (stdin: hook JSON)
 //   node go-cli.mjs page <https address> <tailscale login>   where the approval page is served, and to whom
 //   node go-cli.mjs enroll              a one-time code to add a phone on the page, 10 minutes
-//   node go-cli.mjs keys | trust <code> | untrust <id>       the passkeys this machine trusts
+//   node go-cli.mjs keys | trust <code> | untrust <id>       the passkeys this machine trusts; after the
+//                                      first, a new one waits for a trusted phone to confirm it
 import './runtime.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -13,7 +14,7 @@ import crypto from 'node:crypto'
 import { defaultStateRoot } from './device.mjs'
 import { defaultChatRoot } from './store.mjs'
 import { parseGo, SCOPES } from './grants.mjs'
-import { grantsFor, knownName, publishTyped, applyTyped } from './grants-local.mjs'
+import { grantsFor, knownName, publishTyped, applyTyped, sessionsNamed } from './grants-local.mjs'
 import { ensureDirectory, readJson, atomicJson } from './store-files.mjs'
 
 const stateRoot = defaultStateRoot(), chatRoot = process.env.AGENT_CHAT_ROOT || defaultChatRoot()
@@ -23,14 +24,24 @@ const dir = () => { ensureDirectory(stateRoot); ensureDirectory(grants.dir); ret
 
 function prompt() {
   const typed = parseGo(stdin()?.prompt)
-  // "go ahead" is an ordinary prompt unless a session is called ahead.
-  if (!typed || !knownName({ stateRoot, chatRoot, name: typed.name, grants })) return
+  if (!typed) return
   const say = reason => process.stdout.write(JSON.stringify({ decision: 'block', reason: `agent-chat: ${reason}` }))
+  const { verb, name } = typed
+  // A go or stop that failed must not reach the model as if it were an ordinary prompt.
+  try {
+    if (!knownName({ stateRoot, chatRoot, name, grants })) {
+      // "go ahead" is an ordinary prompt; "go some-lane" is a name typed wrong.
+      return name.includes('-') ? say(`no session is called ${name}; nothing was ${verb === 'stop' ? 'stopped' : 'approved'}.`) : undefined
+    }
+    answer(typed, say)
+  } catch (error) { say(`${verb} ${name} failed, so nothing was ${verb === 'stop' ? 'stopped; it may still be running' : 'approved'}: ${error.message}`) }
+}
+function answer(typed, say) {
   const { verb, name } = typed
   if (typed.error) return say(`nothing was approved; ${typed.error}.`)
   if (verb === 'stop') {
-    const count = grants.stop(name)
-    return say(count ? `the standing go for ${name} has ended here.${grants.device.id === 'local' ? '' : ' The other machines end theirs when the hub reaches them.'}` : `no standing go for ${name} on this machine's list; the other machines were told to stop too.`)
+    const count = grants.stop(name, sessionsNamed({ stateRoot, chatRoot, name }).map(row => row.session))
+    return say(count ? `every go for ${name} has ended here (${count}).${grants.device.id === 'local' ? '' : ' The other machines end theirs when the hub reaches them.'}` : `${name} has no go on this machine.${grants.device.id === 'local' ? '' : ' The other machines were told to stop too.'}`)
   }
   const body = { name, at: Date.now(), ...(typed.ms === undefined ? {} : { ms: typed.ms, ...(typed.scope ? { scope: typed.scope } : {}) }) }
   const raised = applyTyped({ grants, stateRoot, chatRoot, body }), sent = publishTyped({ stateRoot, body })
@@ -39,10 +50,11 @@ function prompt() {
   if (!open && !raised.length && !(sent && typed.ms)) return say(`${name} has no open request${typed.ms ? ', and no session is joined under that name' : ''}.`)
   say(`${open || 'the'} request${open === 1 ? '' : 's'} from ${name} ${open === 1 ? 'is' : 'are'} at the top of the approval page. Confirm on your phone${page ? `: ${page}` : '.'}`)
 }
-function check(classes) {
+function check(args) {
+  const standing = args[0] === '--standing', classes = standing ? args.slice(1) : args
   const input = stdin(), command = input?.tool_input?.command
   if (typeof command !== 'string' || typeof input.session_id !== 'string' || classes.some(c => !SCOPES.includes(c))) return false
-  return grants.check({ session: input.session_id, tool_use_id: input.tool_use_id, cwd: input.cwd, command, classes })
+  return grants.check({ session: input.session_id, tool_use_id: input.tool_use_id, cwd: input.cwd, command, classes, standing })
 }
 
 const [command, ...args] = process.argv.slice(2)
@@ -63,11 +75,7 @@ try {
   } else if (command === 'trust') {
     let key
     try { key = JSON.parse(Buffer.from(String(args[0]).replace(/^ackey1\./, ''), 'base64url').toString('utf8')) } catch { throw new Error('that is not a key code; copy it from "keys" on the other machine') }
-    const url = new URL(key.origin)
-    crypto.createPublicKey({ key: Buffer.from(String(key.key), 'base64url'), format: 'der', type: 'spki' })
-    if (url.protocol !== 'https:' || url.hostname !== key.host || typeof key.id !== 'string') throw new Error('that key code is damaged')
-    grants.addKey({ id: key.id, key: key.key, host: key.host, origin: url.origin, name: String(key.name ?? 'phone').slice(0, 64) })
-    process.stdout.write(`trusted: ${key.name} for ${url.origin}\n`)
-  } else if (command === 'untrust') { if (!grants.removeKey(args[0])) throw new Error('no such key'); process.stdout.write('removed\n') }
+    process.stdout.write(grants.proposeKey(key) ? 'Not trusted yet: confirm it on the approval page of a phone this machine trusts.\n' : `trusted: ${key.name} for ${key.origin}\n`)
+  } else if (command === 'untrust') { if (!grants.removeKey(args[0])) throw new Error('no such key'); process.stdout.write('removed here, with every go it gave; run this on the other machine too\n') }
   else throw new Error('usage: go-cli.mjs prompt | check [class...] | page <address> <login> | enroll | keys | trust <code> | untrust <id>')
 } catch (error) { process.stderr.write(`${error.message}\n`); process.exitCode = 1 }

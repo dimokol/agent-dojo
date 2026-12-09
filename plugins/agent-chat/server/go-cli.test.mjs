@@ -30,7 +30,7 @@ test('go <name> is blocked from the model and named in the reply; it approves no
   const w = await world(t), a = await w.service.call('ask_go', { room: 'r', agent: 'lead', action: 'push it' })
   const out = reply(w.hook('go lead'))
   assert.equal(out.decision, 'block'); assert.match(out.reason, /1 request/); assert.match(out.reason, /phone/)
-  assert.equal(w.grants.status(a.id, 's1').status, 'waiting')
+  assert.equal(w.grants.status(a.id, 'manual:s1').status, 'waiting')
   assert.equal(JSON.parse(fs.readFileSync(path.join(w.grants.dir, 'typed.json'), 'utf8')).name, 'lead')
   assert.match(reply(w.hook('GO lead')).reason, /1 request/)
 })
@@ -43,10 +43,10 @@ test('ordinary prompts pass untouched', async t => {
 test('go <name> standing raises one request to confirm, and stop ends the go', async t => {
   const w = await world(t)
   assert.match(reply(w.hook('go lead standing 3h for pushes')).reason, /phone/); w.hook('go lead standing 3h for pushes')
-  const list = w.grants.list(); assert.equal(list.length, 1); assert.deepEqual([list[0].kind, list[0].ms, list[0].session, list[0].scope], ['standing', 3 * 3600_000, 's1', ['pushes']])
+  const list = w.grants.list(); assert.equal(list.length, 1); assert.deepEqual([list[0].kind, list[0].ms, list[0].session, list[0].scope], ['standing', 3 * 3600_000, 'manual:s1', ['pushes']])
   const phone = testPhone(); w.grants.addKey({ id: phone.id, key: phone.key, host: phone.host, origin: phone.origin, name: 'P' })
   const payload = w.grants.payload([{ id: list[0].id, hash: askHash(list[0]) }]); w.grants.approve({ payload, assertion: phone.sign(payload) })
-  const call = { session_id: 's1', tool_use_id: 'u', cwd: w.projectRoot, tool_input: { command: 'git push' } }
+  const call = { session_id: 'manual:s1', tool_use_id: 'u', cwd: w.projectRoot, tool_input: { command: 'git push' } }
   assert.equal(w.cli(['check', 'pushes'], call).status, 0)
   assert.equal(w.cli(['check', 'merges'], call).status, 1)
   assert.equal(reply(w.hook('stop lead')).decision, 'block')
@@ -71,4 +71,18 @@ test('set-up: page address, enroll code, moving a key to the other machine', asy
   assert.equal(other.cli(['trust', code]).status, 0); assert.equal(other.grants.keys()[0].id, phone.id)
   assert.equal(other.cli(['trust', 'ackey1.junk']).status, 1)
   assert.equal(other.cli(['untrust', phone.id]).status, 0); assert.equal(other.grants.keys().length, 0)
+})
+test('a go or stop that fails, or names nobody, never reaches the model as a prompt', async t => {
+  const w = await world(t)
+  assert.match(reply(w.hook('go leed-x')).reason, /no session is called leed-x; nothing was approved/)
+  await w.service.call('ask_go', { room: 'r', agent: 'lead', action: 'push it' })
+  assert.match(reply(w.hook('  go lead')).reason, /1 request/)
+  fs.writeFileSync(path.join(w.grants.dir, 'state.json'), '{damaged')
+  const out = reply(w.hook('stop lead')); assert.equal(out.decision, 'block'); assert.match(out.reason, /nothing was stopped/)
+})
+test('a second passkey is not trusted from the command line alone', async t => {
+  const w = await world(t), code = p => 'ackey1.' + Buffer.from(JSON.stringify({ id: p.id, key: p.key, host: p.host, origin: p.origin, name: 'x' })).toString('base64url'), one = testPhone(), two = testPhone()
+  assert.match(w.cli(['trust', code(one)]).stdout, /^trusted/)
+  assert.match(w.cli(['trust', code(two)]).stdout, /Not trusted yet/); assert.equal(w.grants.keys().length, 1)
+  w.cli(['untrust', one.id]); w.cli(['trust', code(two)]); assert.equal(w.grants.keys().length, 0)
 })

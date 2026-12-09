@@ -74,3 +74,8 @@ test('with no page address set, nothing listens', async t => {
   t.after(async () => { await page.close(); fs.rmSync(base, { recursive: true, force: true }) })
   assert.equal(await Promise.race([page.ready, new Promise(r => setTimeout(() => r('none'), 100))]), 'none')
 })
+test('a second phone set up with a code still waits for the first to confirm it', async t => {
+  const w = await world(t), first = testPhone(); w.grants.addKey({ id: first.id, key: first.key, host: first.host, origin: first.origin, name: 'P' })
+  w.code('ABCD-EFGH'); const done = await w.enroll(); assert.deepEqual(done.json, { ok: true, waiting: true })
+  assert.deepEqual(w.grants.keys().map(k => k.id), [first.id]); assert.equal((await w.send('GET', '/api/state')).json.asks[0].kind, 'key')
+})

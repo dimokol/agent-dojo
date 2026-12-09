@@ -5,10 +5,14 @@
 state=${AGENT_CHAT_STATE_ROOT:-$HOME/.local/state/agent-chat}
 line=
 IFS= read -r -n 4096 line 2>/dev/null
-case $line in
-  *'"prompt":"'[Gg][Oo]' '* | *'"prompt":"'[Ss][Tt][Oo][Pp]' '*)
+said=${line#*'"prompt":"'}
+[ "$said" = "$line" ] && said=
+said=${said#"${said%%[! ]*}"}
+case $said in
+  [Gg][Oo]' '* | [Ss][Tt][Oo][Pp]' '*)
     command -v node >/dev/null 2>&1 || exit 0
-    out=$({ printf '%s' "$line"; cat; } | node "${0%/*}/../server/go-cli.mjs" prompt 2>/dev/null)
+    line=$line$(cat)
+    out=$(printf '%s' "$line" | node "${0%/*}/../server/go-cli.mjs" prompt 2>/dev/null)
     [ -z "$out" ] || { printf '%s' "$out"; exit 0; }
     ;;
 esac

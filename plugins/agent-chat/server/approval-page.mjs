@@ -43,18 +43,15 @@ export function startApprovalPage({ stateRoot, chatRoot, port = PAGE_PORT, retry
     if (client.type !== 'webauthn.create' || client.origin !== site.origin || !fresh(joining, client.challenge) || auth.length < 37 || !auth.subarray(0, 32).equals(sha(site.host))) throw grantError('The phone sent an answer for another page. Reload and try again.')
     if (!(auth[32] & 1) || !(auth[32] & 4)) throw grantError('The phone did not ask for its unlock.')
     if (auth[32] & 8) throw grantError('That passkey can sync to other devices. Choose one that stays on this phone.')
-    crypto.createPublicKey({ key: bytes(body.key), format: 'der', type: 'spki' })
-    if (typeof body.id !== 'string' || !/^[A-Za-z0-9_-]{8,1400}$/.test(body.id)) throw grantError('The phone sent a damaged answer.')
     fs.rmSync(file, { force: true })
-    grants.addKey({ id: body.id, key: body.key, host: site.host, origin: site.origin, name: String(body.name ?? 'phone').slice(0, 64) })
-    return { ok: true }
+    return { ok: true, waiting: !!grants.proposeKey({ id: body.id, key: body.key, host: site.host, origin: site.origin, name: body.name }) }
   }
   const routes = {
     'GET /api/state': (_, site, grants) => {
       const keys = grants.keys().filter(k => k.origin === site.origin)
       let typed = null
       try { typed = readJson(path.join(dir, 'typed.json'), null); if (typed && Date.now() - typed.at > 30 * 60_000) typed = null } catch {}
-      return { setup: !keys.length, machine: grants.device.name, keys: keys.map(k => k.id), typed: typed?.name ?? null, asks: grants.list().map(ask => ({ ...ask, hash: askHash(ask) })) }
+      return { setup: !keys.length, machine: grants.device.name, device: grants.device.id, keys: keys.map(k => k.id), typed: typed?.name ?? null, asks: grants.list().map(ask => ({ ...ask, hash: askHash(ask) })) }
     },
     'POST /api/challenge': (body, site, grants) => {
       const open = new Map(grants.list().filter(a => a.status === 'waiting').map(a => [a.id, askHash(a)]))

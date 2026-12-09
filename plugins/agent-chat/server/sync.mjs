@@ -20,7 +20,7 @@ import { ensureDirectory, readJson, atomicJson } from './store-files.mjs'
 import { gitCommand } from './project-scope.mjs'
 import { rotateAppend } from './hub.mjs'
 import { createStore } from './store.mjs'
-import { grantsFor, applyTyped } from './grants-local.mjs'
+import { grantsFor, applyTyped, sessionsNamed } from './grants-local.mjs'
 import { projects as localProjects } from './other-projects.mjs'
 
 export const LEASE_MS = 90_000
@@ -125,7 +125,7 @@ export function createSync({ stateRoot, chatRoot, now = Date.now, retryMs = 30_0
   }
   const sendOutbox = async () => {
     let names
-    try { names = fs.readdirSync(files.outbox).filter(name => name.endsWith('.json')) } catch { return }
+    try { names = fs.readdirSync(files.outbox).filter(name => name.endsWith('.json')).sort() } catch { return }
     // Batches stay well under the hub's 1 MB request cap; one post too big on its own goes to failed/.
     const batches = [[]]
     let bytes = 0
@@ -285,7 +285,11 @@ export function createSync({ stateRoot, chatRoot, now = Date.now, retryMs = 30_0
     if (from === device.id || !envelope) return
     const grants = grantsFor({ stateRoot, chatRoot })
     if (envelope.go === 'typed') applyTyped({ grants, stateRoot, chatRoot, body: envelope.body })
-    else grants.receive({ device: from, device_name: devices[from]?.name ?? from, go: envelope.go, body: envelope.body })
+    else {
+      const sessions = envelope.go === 'stop' ? sessionsNamed({ stateRoot, chatRoot, name: String(envelope.body?.name) }).map(row => row.session) : []
+      const refused = grants.receive({ device: from, device_name: devices[from]?.name ?? from, go: envelope.go, body: envelope.body, sessions })
+      if (refused) audit(`go ${envelope.id} (${envelope.go}) refused: ${refused}`)
+    }
   }
 
   const reserve = async (project, room, member) => {

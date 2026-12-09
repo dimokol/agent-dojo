@@ -11,14 +11,16 @@ import { createStore } from './store.mjs'
 // The sender of the wake-up message. It carries no authority: only grant_status says what was approved.
 export const APPROVALS = 'approvals'
 
+// To the other devices, in the order they happened: sync.mjs sends the outbox sorted by file name.
+let queued = 0
+function queue(stateRoot, { go, body }) {
+  const outbox = path.join(syncDir(stateRoot), 'outbox'), id = randomUUID()
+  ensureDirectory(outbox)
+  atomicJson(path.join(outbox, `0-${String(Date.now()).padStart(15, '0')}-${String(queued++).padStart(9, '0')}-${id}.json`), { kind: 'go', id, go, body })
+}
 export function grantsFor({ stateRoot, chatRoot, now }) {
   const paired = loadDevice(stateRoot), device = paired ? { id: paired.id, name: paired.name } : { id: 'local', name: 'this machine' }
-  const publish = ({ go, body }) => {
-    if (!paired) return
-    const outbox = path.join(syncDir(stateRoot), 'outbox'), id = randomUUID()
-    ensureDirectory(outbox)
-    atomicJson(path.join(outbox, `${id}.json`), { kind: 'go', id, go, body })
-  }
+  const publish = event => { if (paired) queue(stateRoot, event) }
   const onGranted = (ask, local) => {
     if (!local?.room || !local.project_root || !chatRoot) return
     createStore({ root: chatRoot, projectRoot: local.project_root, stateRoot }).importDirect(local.room, { device: 'local', deviceName: 'this-machine', seq: 0,
@@ -29,11 +31,13 @@ export function grantsFor({ stateRoot, chatRoot, now }) {
   return createGrants({ stateRoot, device, publish, onGranted, ...(now ? { now } : {}) })
 }
 
+// What a guard sees as the session. A manual client names its own, so it never matches a real tab's.
+export const sessionOf = session => session?.conversationId ?? (session?.id && (['claude', 'codex'].includes(session.runtime) ? session.id : `manual:${session.id}`))
 // Sessions of this machine joined now under a name, one row per project and session.
 export function sessionsNamed({ stateRoot, chatRoot, name }) {
   const wanted = name.toLowerCase(), rows = new Map()
   for (const p of localProjects({ root: chatRoot, stateRoot })) for (const [room, rs] of Object.entries(p.state()?.rooms ?? {})) for (const m of Object.values(rs.members ?? {})) {
-    const session = m.session?.conversationId ?? m.session?.id
+    const session = sessionOf(m.session)
     if (m.joined === true && session && m.agent.toLowerCase() === wanted) rows.set(`${p.project}\0${session}`, { name: m.agent, project: p.project, project_root: p.projectRoot, room, session })
   }
   return [...rows.values()]
@@ -49,9 +53,7 @@ export function knownName({ stateRoot, chatRoot, name, grants }) {
 // The other devices learn of a typed go: what to put at the top, and a standing one to raise there.
 export function publishTyped({ stateRoot, body }) {
   if (!loadDevice(stateRoot)) return false
-  const outbox = path.join(syncDir(stateRoot), 'outbox'), id = randomUUID()
-  ensureDirectory(outbox)
-  atomicJson(path.join(outbox, `${id}.json`), { kind: 'go', id, go: 'typed', body })
+  queue(stateRoot, { go: 'typed', body })
   return true
 }
 const TYPED_MS = 30 * 60_000

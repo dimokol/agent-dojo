@@ -169,3 +169,66 @@ test('what counts as a typed go', () => {
   for (const bad of ['go x standing', 'go x standing forever', 'go x standing 3h for everything', 'go x for pushes', 'go x standing 0h']) assert.equal(parseGo(bad)?.error !== undefined, true, bad)
   for (const no of ['go', 'go for it now', 'please go x', 'go x\nand more', 'going x', 'stop x please', '', null]) assert.equal(parseGo(no), null, String(no))
 })
+
+// Security review, 2026-12-10.
+const standing = (w, extra) => { const s = w.g.askStanding({ name: 'lead', project: 'desk', room: 'r', session: 's1', ms: 8 * 60 * MIN, ...extra }); return s }
+test('stop ends a go whose machine has a faster clock', t => {
+  const w = world(t), s = standing(w), payload = JSON.stringify({ v: 1, at: w.clock.t + 4 * MIN, nonce: 'x', items: [{ id: s.id, hash: askHash(s) }] })
+  w.g.receive({ device: 'd-cccccccccccc', go: 'grant', body: { payload, assertion: w.phone.sign(payload) } })
+  assert.equal(w.check(), true)
+  assert.equal(w.g.stop('lead'), 1); assert.equal(w.check({ tool_use_id: 'b' }), false)
+  w.clock.t += 10 * MIN; assert.equal(w.check({ tool_use_id: 'c' }), false)
+})
+test('stop also ends a one-use go, and one asked under an earlier name', t => {
+  const w = world(t), a = w.ask(), b = w.ask({ name: 'old-name' }); w.approve([a, b])
+  assert.equal(w.g.stop('lead', ['s1']), 2)
+  assert.equal(w.check(), false); assert.equal(w.g.status(b.id, 's1').verified, false)
+  const c = w.ask(); w.clock.t += 1; w.approve([c]); assert.equal(w.check(), true, 'a go after the stop counts')
+})
+test('removing a passkey ends every go it gave', t => {
+  const w = world(t), a = w.ask(), s = standing(w); w.approve([a, s])
+  w.g.removeKey(w.phone.id)
+  assert.equal(w.check(), false); assert.equal(w.check({ command: 'git push' }), false); assert.equal(w.g.status(a.id, 's1').verified, false)
+})
+test('after the first passkey, a new one counts only once a trusted phone confirms it', t => {
+  const w = world(t), p = testPhone({ host: 'pc.example.ts.net' }), raw = { id: p.id, key: p.key, host: p.host, origin: p.origin, name: 'x' }
+  const k = w.g.proposeKey(raw); assert.equal(k.kind, 'key'); assert.equal(w.g.keys().length, 1)
+  assert.throws(() => w.approve([k], p), /not trusted/i)
+  w.approve([k]); assert.deepEqual(w.g.keys().map(x => x.id), [w.phone.id, p.id])
+  for (const x of w.g.keys()) w.g.removeKey(x.id)
+  assert.notEqual(w.g.proposeKey(raw), null, 'removing the last passkey does not open the door again')
+  assert.equal(w.g.keys().length, 0)
+  for (const bad of [null, {}, { ...raw, origin: 'http://pc.example.ts.net' }, { ...raw, host: 'evil.example' }, { ...raw, key: 'junk' }]) assert.throws(() => w.g.proposeKey(bad), /damaged/)
+})
+test('the first passkey on a machine is trusted as it is', t => {
+  const w = world(t), dir = path.join(w.dir, 'fresh'), g = createGrants({ stateRoot: dir }), p = testPhone()
+  assert.equal(g.proposeKey({ id: p.id, key: p.key, host: p.host, origin: p.origin, name: 'x' }), null); assert.equal(g.keys().length, 1)
+})
+test('another device cannot add a passkey here', t => {
+  const w = world(t), p = testPhone(), key = { id: p.id, key: p.key, host: p.host, origin: p.origin, name: 'x' }
+  w.g.receive({ device: 'd-cccccccccccc', go: 'ask', body: { id: 'g-aaaaaaaa', kind: 'key', device: 'd-cccccccccccc', name: 'set-up', project: 'set-up', session: 'set-up', key, created: w.clock.t } })
+  const shown = w.g.list().find(x => x.kind === 'key'); w.approve([shown])
+  assert.equal(w.g.keys().length, 1)
+})
+test('a standing go that arrives late runs for what is left; a one-use go does not', t => {
+  const w = world(t), s = standing(w), a = w.ask(), late = x => { const payload = JSON.stringify({ v: 1, at: w.clock.t - 60 * MIN, nonce: 'x', items: [{ id: x.id, hash: askHash(x) }] }); return w.g.receive({ device: 'd-cccccccccccc', go: 'grant', body: { payload, assertion: w.phone.sign(payload) } }) }
+  assert.match(late(a), /too late/); assert.equal(w.g.status(a.id, 's1').status, 'waiting')
+  assert.equal(late(s), undefined); w.clock.t += 6 * 60 * MIN; assert.equal(w.check({ command: 'git push' }), true); w.clock.t += 61 * MIN; assert.equal(w.check({ command: 'git push' }), false)
+})
+test('a device cannot flood the list or send requests from the future', t => {
+  const w = world(t), from = 'd-cccccccccccc', body = i => ({ id: 'g-' + 'aaaa' + [...String(1000 + i)].map(c => 'abcdefghij'[c]).join(''), kind: 'once', device: from, name: 'x', project: 'p', session: 's', action: 'y', commands: [], created: w.clock.t })
+  assert.match(w.g.receive({ device: from, go: 'ask', body: { ...body(0), created: w.clock.t + 3600_000 } }), /future/)
+  for (let i = 0; i < 230; i++) w.g.receive({ device: from, go: 'ask', body: body(i) })
+  assert.equal(w.g.list().length, 200)
+})
+test('a refused go says why; use spends a go that lists commands too, and the guard still runs each once', t => {
+  const w = world(t), a = w.ask(), payload = w.g.payload([{ id: a.id, hash: askHash(a) }])
+  assert.match(w.g.receive({ device: 'd-cccccccccccc', go: 'grant', body: { payload, assertion: testPhone().sign(payload) } }), /not trusted/)
+  w.approve([a])
+  assert.equal(w.g.status(a.id, 's1', { use: true }).verified, true); assert.equal(w.g.status(a.id, 's1', { use: true }).verified, false)
+  assert.equal(w.check(), true); assert.equal(w.check({ tool_use_id: 'u2' }), false)
+})
+test("the user's own standing request gets through an agent's 20 open requests", t => {
+  const w = world(t); for (let i = 0; i < 20; i++) w.ask()
+  assert.throws(() => w.ask(), /20 requests/); assert.equal(standing(w).kind, 'standing')
+})
