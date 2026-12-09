@@ -88,3 +88,14 @@ test('a retry of mail stored before the name joined elsewhere reads as a duplica
   // A new post to the same name is refused as usual.
   await assert.rejects(f.checklist.service.call('post', { ...args, idempotency_key: 'start-2' }), /new-worker isn't in room pc-desk; it's joined in tsabuka/)
 })
+
+test('a retry after the sender renamed still reads as a duplicate (Mac review of #36)', async t => {
+  const f = await fixture(t)
+  const args = { room: 'pc-desk', from: 'Checklist', to: 'new-worker', message: 'start', idempotency_key: 'start-1' }
+  const first = await f.checklist.service.call('post', args)
+  await f.checklist.service.call('join_room', { room: 'pc-desk', agent: 'Checklist2', session: { id: 'Checklist', runtime: 'manual' } })
+  await f.join('new-worker', 'tsabuka')
+  const retry = await f.checklist.service.call('post', { ...args, from: 'Checklist2' })
+  assert.equal(retry.message_id, first.message_id)
+  assert.equal(retry.duplicate, true)
+})

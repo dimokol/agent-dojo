@@ -189,7 +189,7 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
     let rooms = []
     try {
       if (store.sharedRoom(room)) return
-      if (retryKey && store.history({ room, limit: 10000 }).some(record => record.idempotency_key === retryKey && record.from?.toLowerCase() === String(from).toLowerCase())) return
+      if (retryKey && store.isStoredRetry({ room, from, idempotency_key: retryKey })) return
       const name = (store.ownerName(to) ?? to).toLowerCase()
       const joined = store.memberships().filter(member => member.joined && member.agent.toLowerCase() === name)
       if (joined.some(member => member.room === room)) return
