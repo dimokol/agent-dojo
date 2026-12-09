@@ -8,23 +8,23 @@ import { ensureDirectory, readJson, atomicJson, locked, identifier } from './sto
 // and close-self scripts) and keyed by project, since rooms and names are per project.
 // One file for the machine: { version: 1, projects: { <project>: { <lowercase name>: record } } },
 // record = { name, to, at, kind: 'handoff' | 'closed', by: [participant ids] }.
-const file = stateRoot => path.join(stateRoot, 'handoffs.json')
+export const handoffsFile = stateRoot => path.join(stateRoot, 'handoffs.json')
 const lockOf = stateRoot => { const dir = path.join(stateRoot, 'locks'); ensureDirectory(dir); return path.join(dir, 'handoffs') }
 const empty = () => ({ version: 1, projects: {} })
 const valid = data => data && data.version === 1 && data.projects && typeof data.projects === 'object' && !Array.isArray(data.projects)
 
 // Read-only, and never throws: an unreadable file refuses nothing.
 export function readHandoffs(stateRoot) {
-  try { const data = readJson(file(stateRoot), null); return valid(data) ? data : empty() } catch { return empty() }
+  try { const data = readJson(handoffsFile(stateRoot), null); return valid(data) ? data : empty() } catch { return empty() }
 }
 function update(stateRoot, change) {
   return locked(lockOf(stateRoot), () => {
     let data
-    try { data = readJson(file(stateRoot), null) } catch { data = null }
+    try { data = readJson(handoffsFile(stateRoot), null) } catch { data = null }
     if (!valid(data)) data = empty()
     const result = change(data)
     for (const [project, names] of Object.entries(data.projects)) if (!Object.keys(names).length) delete data.projects[project]
-    atomicJson(file(stateRoot), data)
+    atomicJson(handoffsFile(stateRoot), data)
     return result
   })
 }

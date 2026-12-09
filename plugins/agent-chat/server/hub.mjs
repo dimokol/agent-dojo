@@ -10,6 +10,7 @@
 //
 // A block keeps a device out of every project under a prefix (an owner or a single repo): the hub
 // refuses to subscribe it, make rooms there, join or post there, and never drains those events to it.
+// Direct mail follows it too: the device sees no names from there and trades no mail with them.
 //
 // It never connects out. Devices pair once with an invite code, then sign every request; the hub
 // signs every answer. Each device long-polls GET /v1/drain with its cursor (the last hub sequence it
@@ -104,14 +105,21 @@ function validDirect(e) {
   if (typeof e.body?.plain !== 'string' || !e.body.plain.trim() || e.body.plain.length > 200_000) return false
   return e.fyi === undefined || typeof e.fyi === 'boolean'
 }
-// A device's list of the names its sessions hold, in any room: alias, the project folder's name, joined.
+// A device's list of the names its sessions hold, in any room: alias, the project folder's name,
+// joined, the project's git origin (null with none; '?' when the device couldn't tell), and for a
+// name that handed off or closed itself the first and last step of its handoff chain (handoffs.mjs).
+const validHandoff = chain => Array.isArray(chain) && chain.length >= 1 && chain.length <= 2 && chain.every(step => step && LABEL.test(String(step.name)) &&
+  (step.to === null || LABEL.test(String(step.to))) && typeof step.at === 'string' && step.at.length <= 40 && /^\d{4}-\d{2}-\d{2}T/.test(step.at))
 function validNames(list) {
   if (!Array.isArray(list) || list.length > 5000) return null
   const out = []
   for (const row of list) {
     try { identifier(row?.alias, 'agent') } catch { return null }
     if (!LABEL.test(String(row.project ?? '')) || typeof row.joined !== 'boolean') return null
-    out.push({ alias: row.alias, project: row.project, joined: row.joined })
+    if (row.origin != null && !validProject(row.origin)) return null
+    if (row.handoff !== undefined && !validHandoff(row.handoff)) return null
+    out.push({ alias: row.alias, project: row.project, joined: row.joined, origin: row.origin === undefined ? '?' : row.origin,
+      ...(row.handoff ? { handoff: row.handoff.map(({ name, to, at }) => ({ name, to, at })) } : {}) })
   }
   return out
 }
@@ -147,7 +155,7 @@ export function createHub({ dir = defaultHubDir(), now = Date.now, log = () => {
   // latest one matters. Each device's list has a version that answers carry, so a device fetches
   // the lists only when one changed.
   const names = readJson(files.names, {})
-  const holds = (device, alias, joined) => (names[device]?.names ?? []).some(row => lower(row.alias) === lower(alias) && (!joined || row.joined))
+  const rowsOf = (device, alias, project) => (names[device]?.names ?? []).filter(row => lower(row.alias) === lower(alias) && (!project || row.project === project))
   const cursors = readJson(files.cursors, {})
   let cursorTimer = null
   const saveCursorsSoon = () => { cursorTimer ??= setTimeout(() => { cursorTimer = null; try { atomicJson(files.cursors, cursors) } catch {} }, 1000) }
@@ -163,9 +171,13 @@ export function createHub({ dir = defaultHubDir(), now = Date.now, log = () => {
   }
   const blocked = (device, project) => blockedBy(devices[device]?.blocked, project)
   const follows = (device, project) => devices[device]?.projects?.includes(project) && !blocked(device, project)
+  // A project whose origin isn't known might be a blocked one, so a device with blocks is kept from it.
+  const barred = (device, origin) => Boolean(devices[device]?.blocked?.length) && (origin === undefined || origin === '?' || blockedBy(devices[device].blocked, origin))
   const refuse = (device, project) => { audit(`blocked ${device} ${project}`); return [403, { error: 'project blocked for this device on the hub' }] }
-  const devicesView = () => Object.fromEntries(Object.entries(devices).filter(([, d]) => !d.revoked).map(([id, d]) => [id, { name: d.name, last_seen: lastSeen.get(id) ?? null, seen_ms_ago: lastSeen.has(id) ? now() - lastSeen.get(id) : null, names_v: names[id]?.v ?? 0 }]))
-  const pending = (device, cursor) => events.filter(event => event.seq > cursor && (event.type === 'direct' ? event.to_device === device : follows(device, event.project))).slice(0, DRAIN_BATCH)
+  // Changes with the list and with any block, which changes what a device may see of it.
+  const listVersion = id => { const blocks = Object.entries(devices).filter(([, d]) => d.blocked?.length).map(([key, d]) => [key, d.blocked]); return blocks.length ? `${names[id].v}:${sha256(JSON.stringify(blocks)).slice(0, 12)}` : names[id].v }
+  const devicesView = () => Object.fromEntries(Object.entries(devices).filter(([, d]) => !d.revoked).map(([id, d]) => [id, { name: d.name, last_seen: lastSeen.get(id) ?? null, seen_ms_ago: lastSeen.has(id) ? now() - lastSeen.get(id) : null, names_v: names[id] ? listVersion(id) : 0 }]))
+  const pending = (device, cursor) => events.filter(event => event.seq > cursor && (event.type === 'direct' ? event.to_device === device && !(event.origins ?? ['?']).some(origin => barred(device, origin)) : follows(device, event.project))).slice(0, DRAIN_BATCH)
   const takeToken = device => {
     const t = now(), bucket = buckets.get(device) ?? { tokens: 120, at: t }
     bucket.tokens = Math.min(120, bucket.tokens + (t - bucket.at) / 50); bucket.at = t
@@ -252,7 +264,8 @@ export function createHub({ dir = defaultHubDir(), now = Date.now, log = () => {
       if (!held || JSON.stringify(held.names) !== JSON.stringify(list)) { names[device] = { v: (held?.v ?? 0) + 1, names: list }; atomicJson(files.names, names) }
       return [200, { v: names[device].v }]
     },
-    'GET /v1/names': () => [200, { names: Object.fromEntries(Object.entries(names).filter(([id]) => devices[id] && !devices[id].revoked).map(([id, entry]) => [id, { name: devices[id].name, ...entry }])), devices: devicesView() }],
+    'GET /v1/names': device => [200, { names: Object.fromEntries(Object.entries(names).filter(([id]) => devices[id] && !devices[id].revoked).map(([id, entry]) => [id, { name: devices[id].name, v: listVersion(id),
+      names: entry.names.filter(row => !barred(device, row.origin) && !barred(id, row.origin)).map(({ origin, ...row }) => row) }])), devices: devicesView() }],
     // A device sends only under a name it lists as joined, and only to a name the target device lists.
     'POST /v1/direct': (device, body) => {
       if (!Array.isArray(body?.messages) || body.messages.length > 100) return [400, { error: 'invalid messages' }]
@@ -261,13 +274,16 @@ export function createHub({ dir = defaultHubDir(), now = Date.now, log = () => {
         if (!validDirect(envelope)) { results[envelope?.id ?? '?'] = { error: 'invalid envelope' }; continue }
         const earlier = messageIds.get(envelope.id)
         if (earlier) { results[envelope.id] = earlier.device === device ? { stored: earlier.seq } : { error: 'message id taken' }; continue }
-        if (!holds(device, envelope.from, true)) { results[envelope.id] = { error: 'sender name not joined on this device' }; continue }
+        const open = row => !barred(device, row.origin) && !barred(envelope.to_device, row.origin)
+        const sender = rowsOf(device, envelope.from, envelope.from_project).find(row => row.joined)
+        if (!sender || !open(sender)) { results[envelope.id] = { error: 'sender name not joined on this device' }; continue }
         // A name another device holds in a shared room is that device's, whatever this one lists.
         if ([...rooms.values()].some(entry => { const held = entry.members.get(lower(envelope.from)); return held && held.device !== device && held.joined })) { results[envelope.id] = { error: 'sender name held by another device' }; continue }
         const target = devices[envelope.to_device]
         if (!target || target.revoked || envelope.to_device === device) { results[envelope.id] = { error: 'no such device' }; continue }
-        if (!holds(envelope.to_device, envelope.to, false)) { results[envelope.id] = { error: 'name not on that device' }; continue }
-        results[envelope.id] = { stored: record({ type: 'direct', device, to_device: envelope.to_device, envelope }).seq }
+        const at = rowsOf(envelope.to_device, envelope.to, envelope.project)
+        if (!at.length || !at.every(open)) { results[envelope.id] = { error: 'name not on that device' }; continue }
+        results[envelope.id] = { stored: record({ type: 'direct', device, to_device: envelope.to_device, origins: [...new Set([sender, ...at].map(row => row.origin))].filter(Boolean), envelope }).seq }
       }
       return [200, { results, devices: devicesView() }]
     },

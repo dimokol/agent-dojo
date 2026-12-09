@@ -21,6 +21,7 @@ import { gitCommand } from './project-scope.mjs'
 import { rotateAppend } from './hub.mjs'
 import { createStore } from './store.mjs'
 import { projects as localProjects } from './other-projects.mjs'
+import { handoffsFile, readHandoffs, handoffChain } from './handoffs.mjs'
 
 export const LEASE_MS = 90_000
 const FAILED_KEEP_MS = 30 * 86400_000
@@ -34,6 +35,8 @@ const TOO_BIG_BYTES = 900_000
 const NAME_RECENT_MS = 14 * 86400_000
 // A hub without the name-list routes (older than this device) is asked again after this long.
 const OLD_HUB_RETRY_MS = 10 * 60_000
+// A project the hub blocks for this device is asked for again after this long, in case it's unblocked.
+const BLOCKED_RETRY_MS = 10 * 60_000
 const LABEL = /^[A-Za-z0-9._-]{1,64}$/
 const NAME = /^(?!\.\.?$)[A-Za-z0-9._-]{1,64}$/
 
@@ -42,7 +45,12 @@ export function originOf(projectRoot, { timeoutMs = 5000 } = {}) {
     (error, stdout) => resolve(error ? null : normalizeOrigin(String(stdout).trim()))))
 }
 
-export function createSync({ stateRoot, chatRoot, now = Date.now, retryMs = 30_000, drainWaitS = DRAIN_WAIT_S, log = () => {} }) {
+// A project's git origin for the name list: null when git says it has none, undefined when that
+// couldn't be told (a folder that is gone, a git that timed out), which the hub treats with care.
+const knownOrigin = projectRoot => new Promise(resolve => execFile(gitCommand(), ['-C', projectRoot, 'remote', 'get-url', 'origin'], { encoding: 'utf8', timeout: 5000, windowsHide: true, env: { ...process.env, LC_ALL: 'C' } },
+  (error, stdout, stderr) => resolve(!error ? normalizeOrigin(String(stdout).trim()) : /no such remote|not a git repository \(/i.test(String(stderr)) ? null : undefined)))
+
+export function createSync({ stateRoot, chatRoot, now = Date.now, retryMs = 30_000, drainWaitS = DRAIN_WAIT_S, blockedRetryMs = BLOCKED_RETRY_MS, log = () => {} }) {
   const dir = syncDir(stateRoot)
   ensureDirectory(dir)
   const files = { cursor: path.join(dir, 'cursor.json'), projects: path.join(dir, 'projects.json'), outbox: path.join(dir, 'outbox'), failed: path.join(dir, 'failed'), audit: path.join(dir, 'audit.log'), lock: path.join(dir, 'sync.lock') }
@@ -57,7 +65,7 @@ export function createSync({ stateRoot, chatRoot, now = Date.now, retryMs = 30_0
   let devicesAt = 0
   let devices = {}, lock = null, stopped = false, running = null, abort = null, flushing = null, watcher = null, wakeLoop = null
   // Direct mail: the names other devices hold (device id -> { name, v, names }), and this device's own.
-  let directory = {}, directoryLoaded = false, namesWanted = null, namesSent = null, oldHubUntil = 0
+  let directory = {}, directoryLoaded = false, namesWanted = null, namesSent = null, oldHubUntil = 0, nudged = false
 
   const projectKey = async projectRoot => {
     if (keys.has(projectRoot)) return keys.get(projectRoot)
@@ -87,9 +95,19 @@ export function createSync({ stateRoot, chatRoot, now = Date.now, retryMs = 30_0
 
   const request = (method, pathname, body, options) => deviceRequest(device, method, pathname, body, options)
 
+  const toSubscribe = entry => !entry.subscribed && !(entry.blockedUntil > now())
   const subscribe = async () => {
-    for (const [project, entry] of projects) if (!entry.subscribed) {
-      const answer = await request('POST', '/v1/projects', { project })
+    for (const [project, entry] of projects) if (toSubscribe(entry)) {
+      let answer
+      try { answer = await request('POST', '/v1/projects', { project }) }
+      catch (error) {
+        // Blocked for this device on the hub: only this project waits, the others go on.
+        if (error.status !== 403) throw error
+        if (!entry.blockedUntil) audit(`project ${project} not followed: ${String(error.message).slice(0, 120)}`)
+        entry.blockedUntil = now() + blockedRetryMs
+        continue
+      }
+      entry.blockedUntil = 0
       entry.subscribed = true
       if (answer.devices) { devices = answer.devices; devicesAt = now() }
       if (!apply(answer.events)) { entry.subscribed = false; throw new Error('a message could not be stored here yet; retrying') }
@@ -204,26 +222,52 @@ export function createSync({ stateRoot, chatRoot, now = Date.now, retryMs = 30_0
   // The names this device's sessions hold in every project here: joined ones, and closed ones
   // active in the last 14 days. A project's state file is parsed again only when it changed.
   const perProject = new Map()   // project -> { mtime, rows }
-  const localNames = () => {
+  const projectStores = new Map()
+  const storeOf = p => {
+    if (!projectStores.has(p.project)) projectStores.set(p.project, createStore({ root: chatRoot, projectRoot: p.projectRoot, stateRoot }))
+    return projectStores.get(p.project)
+  }
+  const origins = new Map()      // project folder -> { origin, at }; one that couldn't be told is asked again
+  const learnOrigins = async roots => {
+    const unknown = roots.filter(root => !origins.has(root) || (origins.get(root).origin === undefined && now() - origins.get(root).at > OLD_HUB_RETRY_MS))
+    await Promise.all(unknown.map(async root => {
+      let override = null
+      try { override = readJson(files.projects, {})[root] ?? null } catch {}
+      const origin = override && validProject(override) ? override : await knownOrigin(root)
+      origins.set(root, { origin: origin && !validProject(origin) ? undefined : origin, at: now() })
+    }))
+    return unknown.length > 0
+  }
+  // A name that handed off or closed itself says so on its row, so a sender on another device is
+  // refused with where to post, as a sender here is (server.mjs refuseHandedOff).
+  const handedOff = (p, alias, records) => {
+    try {
+      const chain = handoffChain(records, alias, (name, record) => !storeOf(p).handoffApplies(name, record)).map(({ name, to, at }) => ({ name, to, at }))
+      return chain.length ? { handoff: chain.length > 1 ? [chain[0], chain.at(-1)] : chain } : {}
+    } catch { return {} }
+  }
+  const mtimeOf = file => { try { return fs.statSync(file).mtimeMs } catch { return 0 } }
+  const localNames = async () => {
     const rows = new Map(), seen = new Set()
-    let changed = false
-    for (const p of localProjects({ root: chatRoot, stateRoot })) {
-      if (!LABEL.test(p.project)) continue
+    const here = localProjects({ root: chatRoot, stateRoot }).filter(p => LABEL.test(p.project))
+    let changed = await learnOrigins(here.map(p => p.projectRoot))
+    const handoffsAt = mtimeOf(handoffsFile(stateRoot)), handoffs = readHandoffs(stateRoot).projects
+    for (const p of here) {
       seen.add(p.project)
-      let mtime = 0
-      try { mtime = fs.statSync(p.stateFile).mtimeMs } catch {}
+      const mtime = `${mtimeOf(p.stateFile)} ${handoffsAt}`
       let cached = perProject.get(p.project)
       if (!cached || cached.mtime !== mtime) {
-        const mine = new Map()
+        const mine = new Map(), records = handoffs[p.project]
         for (const rs of Object.values(p.state()?.rooms ?? {})) for (const m of Object.values(rs.members ?? {})) {
           if (typeof m?.agent !== 'string' || !NAME.test(m.agent)) continue
-        if (!m.joined && Math.max(m.owner_since ?? 0, ...(m.ring_times ?? [])) < now() - NAME_RECENT_MS) continue
+          // Past that age only a handed-off name stays, so its senders still hear where to post.
+          if (!m.joined && Math.max(m.owner_since ?? 0, ...(m.ring_times ?? [])) < now() - NAME_RECENT_MS && !(records && Object.hasOwn(records, m.agent.toLowerCase()) && handedOff(p, m.agent, records).handoff)) continue
           if (!mine.get(m.agent.toLowerCase())?.joined) mine.set(m.agent.toLowerCase(), { alias: m.agent, project: p.project, joined: m.joined === true })
         }
-        cached = { mtime, rows: [...mine.values()] }
+        cached = { mtime, rows: [...mine.values()].map(row => ({ ...row, ...(records && !row.joined ? handedOff(p, row.alias, records) : {}) })) }
         perProject.set(p.project, cached); changed = true
       }
-      for (const row of cached.rows) rows.set(`${p.project}\0${row.alias.toLowerCase()}`, row)
+      for (const row of cached.rows) rows.set(`${p.project}\0${row.alias.toLowerCase()}`, { ...row, origin: origins.get(p.projectRoot)?.origin })
     }
     for (const project of perProject.keys()) if (!seen.has(project)) { perProject.delete(project); changed = true }
     // The hub takes at most 5000 rows; joined names go first if there are ever more.
@@ -232,9 +276,10 @@ export function createSync({ stateRoot, chatRoot, now = Date.now, retryMs = 30_0
   }
   const oldHub = error => { if (error.status !== 404) return false; oldHubUntil = now() + OLD_HUB_RETRY_MS; return true }
   const pushNames = async () => {
+    nudged = false
     if (oldHubUntil > now()) return
     // What should be on the hub is kept apart from what it acknowledged, so a failed send retries.
-    const { changed, list } = localNames()
+    const { changed, list } = await localNames()
     if (changed || !namesWanted) namesWanted = { text: JSON.stringify(list), list }
     const text = namesWanted.text
     if (text === namesSent) return
@@ -252,8 +297,8 @@ export function createSync({ stateRoot, chatRoot, now = Date.now, retryMs = 30_0
       directoryLoaded = true
     } catch (error) { if (error.unreachable || error.name === 'AbortError') throw error; oldHub(error) }
   }
-  // Direct mail for this device goes into the room where the name is, joined rooms first.
-  const projectStores = new Map()
+  // Direct mail for this device goes into the room where the name is: joined rooms first, then
+  // rooms that stay on this device, since what is filed here isn't in other devices' copies.
   const deliverDirect = event => {
     const e = event.envelope, wanted = String(e.to).toLowerCase(), found = []
     for (const p of localProjects({ root: chatRoot, stateRoot })) {
@@ -261,13 +306,13 @@ export function createSync({ stateRoot, chatRoot, now = Date.now, retryMs = 30_0
       for (const [room, rs] of Object.entries(p.state()?.rooms ?? {})) for (const m of Object.values(rs.members ?? {}))
         if (m.agent.toLowerCase() === wanted) found.push({ p, room, joined: m.joined === true })
     }
-    const hit = found.sort((a, b) => Number(b.joined) - Number(a.joined))[0]
+    const shared = row => { try { return Number(Boolean(storeOf(row.p).sharedRoom(row.room))) } catch { return 1 } }
+    const hit = found.sort((a, b) => Number(b.joined) - Number(a.joined) || shared(a) - shared(b))[0]
     if (!hit) { audit(`direct ${e.id} for ${e.to}: that name is not here; dropped`); return }
     // Only a busy lock is worth another try from the same cursor; anything else (a room folder
     // gone, a damaged state) would stop every later event for this device, so the mail is dropped.
     try {
-      if (!projectStores.has(hit.p.project)) projectStores.set(hit.p.project, createStore({ root: chatRoot, projectRoot: hit.p.projectRoot, stateRoot }))
-      projectStores.get(hit.p.project).importDirect(hit.room, { device: event.device, deviceName: devices[event.device]?.name ?? directory[event.device]?.name ?? event.device, seq: event.seq, envelope: e })
+      storeOf(hit.p).importDirect(hit.room, { device: event.device, deviceName: devices[event.device]?.name ?? directory[event.device]?.name ?? event.device, seq: event.seq, envelope: e })
     } catch (error) {
       if (error?.errcode === 5 || /database is locked|EBUSY|EAGAIN/.test(String(error?.message))) throw error
       audit(`direct ${e.id} for ${e.to} dropped: ${String(error?.message).slice(0, 120)}`)
@@ -312,7 +357,7 @@ export function createSync({ stateRoot, chatRoot, now = Date.now, retryMs = 30_0
     try {
       // A project added after this pass subscribed (its addProject found no drain to abort) is
       // picked up on the next pass at once, not after a full long poll.
-      const wait = [...projects.values()].some(entry => !entry.subscribed) ? 0 : drainWaitS
+      const wait = nudged || [...projects.values()].some(toSubscribe) ? 0 : drainWaitS
       const answer = await request('GET', `/v1/drain?cursor=${cursor}&wait=${wait}`, undefined, { timeoutMs: (wait + 15) * 1000, signal: abort.signal })
       if (answer.devices) { devices = answer.devices; devicesAt = now() }
       if (!apply(answer.events)) throw new Error('a message could not be stored here yet; retrying from the same cursor')
@@ -373,11 +418,13 @@ export function createSync({ stateRoot, chatRoot, now = Date.now, retryMs = 30_0
       return ago < LEASE_MS ? { state: 'sent', detail: `${name} is online; it wakes when the hub hands it over` } : { state: 'queued', detail: `queued until ${name} is back` }
     },
     flush: () => flushOutbox(),
-    // Where a name is held on other devices: [{ device, device_name, project, joined }].
+    // A name was joined here: the hub hears at once, since it takes direct mail only from a name it lists.
+    nudge() { nudged = true; abort?.abort() },
+    // Where a name is held on other devices: [{ device, device_name, project, joined, handoff }].
     directory(alias) {
       const wanted = String(alias).toLowerCase()
       return Object.entries(directory).filter(([id]) => devices[id] !== undefined || !Object.keys(devices).length).flatMap(([id, entry]) =>
-        (entry.names ?? []).filter(row => row.alias.toLowerCase() === wanted).map(row => ({ device: id, device_name: entry.name ?? id, alias: row.alias, project: row.project, joined: row.joined })))
+        (entry.names ?? []).filter(row => row.alias.toLowerCase() === wanted).map(row => ({ device: id, device_name: entry.name ?? id, alias: row.alias, project: row.project, joined: row.joined, ...(row.handoff ? { handoff: row.handoff } : {}) })))
     },
     // A direct post waits in the outbox like a shared-room post until the hub stores it.
     queueDirect(envelope) {

@@ -12,7 +12,9 @@ import { serveHub, createInvite } from './hub.mjs'
 import { pair, loadDevice, deviceRequest } from './device.mjs'
 import { createSync } from './sync.mjs'
 import { createStore } from './store.mjs'
-import { createService } from './server.mjs'
+import { createService, ALLOWED_ERROR } from './server.mjs'
+import { recordHandoffs } from './handoffs.mjs'
+import { projects } from './other-projects.mjs'
 
 const until = async (check, what, ms = 10_000) => {
   const end = Date.now() + ms
@@ -27,7 +29,7 @@ const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { stdio:
 
 // Two devices. Each has the shared git project "desk"; the mac also has "tools", a folder with no
 // git origin that only it knows (like Agent Chats on the Mac).
-async function world(t) {
+async function world(t, { drainWaitS = 1 } = {}) {
   const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agent-chat-direct-')))
   const hubDir = path.join(base, 'hub')
   const engines = [], services = []
@@ -48,7 +50,7 @@ async function world(t) {
     const stateRoot = path.join(dir, 'state'), chatRoot = path.join(dir, 'chats')
     fs.mkdirSync(stateRoot, { mode: 0o700 })
     await pair(stateRoot, createInvite(hubDir, { address: `127.0.0.1:${hub.port}` }), { name })
-    const sync = createSync({ stateRoot, chatRoot, drainWaitS: 1, retryMs: 100 })
+    const sync = createSync({ stateRoot, chatRoot, drainWaitS, retryMs: 100, blockedRetryMs: 1000 })
     engines.push(sync); sync.start()
     const transport = []
     const adapters = { async deliver(input) { transport.push({ agent: input.agent, texts: input.messages.map(m => m.message) }); return { status: 'accepted', attempted: true, detail: 'scripted' } } }
@@ -61,7 +63,7 @@ async function world(t) {
       services.push(service)
       return { store, service }
     }
-    devices[name] = { stateRoot, chatRoot, sync, transport, adapters, desk: project('desk', 'https://github.com/dimokol/desk') }
+    devices[name] = { stateRoot, chatRoot, sync, transport, adapters, addProject: project, desk: project('desk', 'https://github.com/dimokol/desk') }
     await sync.addProject(devices[name].desk.store.projectRoot, devices[name].desk.store)
   }
   devices.mac.tools = (() => {
@@ -88,7 +90,7 @@ test('a PC session in a shared room reaches a Mac session in a Mac-only project,
   await join(mac.tools, 'Reach', 'dev')
   await until(() => pc.sync.directory('Reach').length, 'Reach in the pc directory')
 
-  const sent = await pc.desk.service.call('post', { room: 'pc-desk', from: 'PCDesk', to: 'Reach', message: 'PING across' })
+  const sent = await pc.desk.service.call('post', { room: 'pc-desk', from: 'PCDesk', to: 'Reach', project: 'tools', message: 'PING across' })
   assert.match(sent.route_note, /Reach is on mac \(project tools\); this went there through the hub/)
   assert.equal(sent.delivery[0].device, 'mac')
   await until(() => mac.transport.some(frame => frame.agent === 'Reach' && frame.texts.includes('PING across')), 'Reach woken on the mac')
@@ -117,7 +119,7 @@ test('mail to a closed name on the other device is filed there and reads held/cl
   await join(mac.tools, 'Sleeper', 'dev')
   await mac.tools.service.call('leave_room', { room: 'dev', agent: 'Sleeper' })
   await until(() => pc.sync.directory('Sleeper').some(row => !row.joined), 'Sleeper listed as closed')
-  const sent = await pc.desk.service.call('post', { room: 'lounge', from: 'PCDesk', to: 'Sleeper', message: 'for later' })
+  const sent = await pc.desk.service.call('post', { room: 'lounge', from: 'PCDesk', to: 'Sleeper', project: 'tools', message: 'for later' })
   assert.equal(sent.delivery[0].state, 'held'); assert.equal(sent.delivery[0].reason, 'closed')
   await until(() => mac.tools.store.history({ room: 'dev' }).some(row => row.message === 'for later' && row.from_device === 'pc'), 'filed in dev on the mac')
   assert.ok(!mac.transport.some(frame => frame.texts.includes('for later')), 'nobody rung for a closed name')
@@ -184,4 +186,294 @@ test('the hub refuses direct mail under a name another device holds in a shared 
   const forged = { id: 'forge-held-1', from: 'MacLead', to: 'Reach', to_device: macId, from_project: 'desk', ts: new Date().toISOString(), body: { plain: 'x' } }
   const answer = await deviceRequest(device, 'POST', '/v1/direct', { messages: [forged] })
   assert.equal(answer.results[forged.id].error, 'sender name held by another device')
+})
+
+// The name leaves its rooms, as a closing tab does, and its handoff is recorded as chat-cli.mjs does.
+const handOff = async (d, p, room, joined, to) => {
+  await p.service.call('leave_room', { room, agent: joined.agent })
+  recordHandoffs(d.stateRoot, [{ project: path.basename(p.store.projectRoot), name: joined.agent, to, by: [joined.participant_id] }], '2026-12-01T10:00:00.000Z')
+}
+const refusedWith = async (post, text) => {
+  await assert.rejects(post, error => { assert.equal(error.message, text); assert.match(error.message, ALLOWED_ERROR); return true })
+}
+for (const [there, here] of [['pc', 'mac'], ['mac', 'pc']]) test(`mail from the ${here} to a name that handed off or closed itself on the ${there} is refused, and points to the successor`, { timeout: 30_000 }, async t => {
+  const { devices } = await world(t)
+  const a = devices[here], b = devices[there]
+  await join(a.desk, 'Sender', 'lounge')
+  const lane = await join(b.desk, 'Lane', 'work'), ender = await join(b.desk, 'Ender', 'work')
+  await until(() => a.sync.directory('Lane').some(row => row.joined), 'Lane in the directory')
+  const post = to => a.desk.service.call('post', { room: 'lounge', from: 'Sender', to, message: 'fixture' })
+  assert.equal((await post('Lane')).device, there)
+  await until(() => b.desk.store.history({ room: 'work' }).some(row => row.to === 'Lane'), 'first mail filed')
+  const [got] = await b.desk.service.call('inbox', { room: 'work', agent: 'Lane' })
+  await b.desk.service.call('post', { room: 'work', from: 'Lane', to: 'Sender', reply_to: got.message_id, message: 'answer' })
+  const answer = await until(() => a.desk.store.history({ room: 'lounge' }).find(row => row.from === 'Lane'), 'the answer')
+
+  await handOff(b, b.desk, 'work', lane, 'Next')
+  await handOff(b, b.desk, 'work', ender, null)
+  await until(() => a.sync.directory('Lane').some(row => row.handoff) && a.sync.directory('Ender').some(row => row.handoff), 'the handoffs in the directory')
+  const toLane = 'Lane handed off to Next on 2026-12-01; post to Next. Nothing was sent.'
+  await refusedWith(post('Lane'), toLane)
+  await refusedWith(a.desk.service.call('post', { room: 'lounge', from: 'Sender', to: 'Lane', reply_to: answer.id, message: 'fixture' }), toLane)
+  await refusedWith(post('Ender'), 'Ender closed itself on 2026-12-01 with no successor. Nothing was sent.')
+  assert.equal(outbox(a).length, 0)
+
+  // The successor closes itself too: the refusal says the line has ended.
+  const next = await join(b.desk, 'Next', 'work')
+  await handOff(b, b.desk, 'work', next, null)
+  const ended = 'Lane handed off to Next on 2026-12-01, which closed itself with no successor. Nothing was sent.'
+  await until(() => a.sync.directory('Lane').some(row => row.handoff?.length === 2), 'the ended chain in the directory')
+  await refusedWith(post('Lane'), ended)
+
+  // Joined again under the name, it takes mail again.
+  await join(b.desk, 'Lane', 'work')
+  await until(() => a.sync.directory('Lane').some(row => row.joined), 'Lane back')
+  assert.equal((await post('Lane')).device, there)
+  await until(() => b.desk.store.history({ room: 'work' }).filter(row => row.to === 'Lane').length === 2, 'mail filed again')
+})
+
+test('project given: a name reachable there only in a shared room never sends to its namesake in another project', { timeout: 30_000 }, async t => {
+  const { devices: { mac, pc } } = await world(t)
+  await mac.desk.service.call('create_room', { room: 'bridge', title: 'Bridge', shared: true })
+  await join(mac.desk, 'Twin', 'bridge')
+  await join(mac.tools, 'Sender', 'dev')
+  const other = pc.addProject('garden')
+  await join(other, 'Twin', 'shed')
+  await until(() => mac.sync.directory('Twin').some(row => row.project === 'garden' && row.joined), 'the namesake in the directory')
+  const refused = 'Twin is reachable only in shared room bridge of project desk, and the hub does not carry mail from another project yet; post from a session joined there. Nothing was sent.'
+  await refusedWith(mac.tools.service.call('post', { room: 'dev', from: 'Sender', to: 'Twin', project: 'desk', message: 'fixture' }), refused)
+  assert.equal(outbox(mac).length, 0)
+})
+
+test('a post in a shared room to a name not known there yet is held in that room; project or reply_to still crosses', { timeout: 30_000 }, async t => {
+  const { devices: { mac, pc } } = await world(t)
+  await mac.desk.service.call('create_room', { room: 'bridge', title: 'Bridge', shared: true })
+  await join(mac.desk, 'Lead', 'bridge')
+  await join(mac.tools, 'LocalElsewhere', 'dev')
+  const other = pc.addProject('garden')
+  await join(other, 'RemoteElsewhere', 'shed')
+  await until(() => mac.sync.directory('RemoteElsewhere').length && mac.desk.store.sharedRoom('bridge'), 'the directory')
+  for (const to of ['LocalElsewhere', 'RemoteElsewhere']) {
+    const sent = await mac.desk.service.call('post', { room: 'bridge', from: 'Lead', to, message: `hold for ${to}` })
+    assert.equal(sent.route_note, undefined); assert.equal(sent.project, undefined)
+    assert.ok(mac.desk.store.history({ room: 'bridge' }).some(row => row.id === sent.message_id), 'kept in the shared room')
+  }
+  assert.ok(!mac.tools.store.history({ room: 'dev' }).length)
+  await until(() => !outbox(mac).length, 'mac outbox emptied')
+  // The held post reaches a session that joins the shared room later, on the other device.
+  await until(() => pc.desk.store.listRooms().some(row => row.room === 'bridge'), 'bridge on the pc')
+  await until(() => pc.desk.store.history({ room: 'bridge' }).some(row => row.to === 'RemoteElsewhere'), 'the held post on the pc')
+  const named = await mac.desk.service.call('post', { room: 'bridge', from: 'Lead', to: 'RemoteElsewhere', project: 'garden', message: 'crosses' })
+  assert.match(named.route_note, /RemoteElsewhere is on pc \(project garden\)/)
+  await until(() => other.store.history({ room: 'shed' }).some(row => row.message === 'crosses'), 'filed in the garden')
+  // The answer is filed in bridge, where Lead is; a reply to it from there goes back.
+  const [got] = await other.service.call('inbox', { room: 'shed', agent: 'RemoteElsewhere' })
+  await other.service.call('post', { room: 'shed', from: 'RemoteElsewhere', to: 'Lead', reply_to: got.message_id, message: 'answer' })
+  const answer = await until(() => mac.desk.store.history({ room: 'bridge' }).find(row => row.message === 'answer'), 'the answer')
+  const back = await mac.desk.service.call('post', { room: 'bridge', from: 'Lead', to: 'RemoteElsewhere', reply_to: answer.id, message: 'thanks' })
+  assert.equal(back.device, 'pc')
+})
+
+test('a reply to direct mail on a machine with no sync engine says so', { timeout: 30_000 }, async t => {
+  const { devices: { mac, pc } } = await world(t)
+  await join(mac.tools, 'Reach', 'dev')
+  await join(pc.desk, 'PCDesk', 'lounge')
+  await until(() => pc.sync.directory('Reach').length, 'directory loaded')
+  const sent = await pc.desk.service.call('post', { room: 'lounge', from: 'PCDesk', to: 'Reach', message: 'hello' })
+  await until(() => mac.tools.store.history({ room: 'dev' }).some(row => row.id === sent.message_id), 'filed on the mac')
+  const alone = createService({ store: mac.tools.store, adapters: mac.adapters, env: {} })
+  await alone.call('join_room', { room: 'dev', agent: 'Solo', session: { id: 'solo-session', runtime: 'manual' } })
+  await refusedWith(alone.call('post', { room: 'dev', from: 'Solo', to: 'PCDesk', reply_to: sent.message_id, message: 'fixture' }),
+    'PCDesk is on pc, and this machine is not connected to the agent-chat hub. Nothing was sent.')
+  alone.close()
+})
+
+test('a name that just joined can send direct mail at once, not after the long poll', { timeout: 30_000 }, async t => {
+  const { devices: { mac, pc } } = await world(t, { drainWaitS: 12 })
+  await join(mac.tools, 'Reach', 'dev')
+  await until(() => pc.sync.directory('Reach').length, 'directory loaded', 20_000)
+  // Let the pc settle into its long poll before the new name joins.
+  await new Promise(resolve => setTimeout(resolve, 500))
+  await join(pc.desk, 'Newcomer', 'lounge')
+  const started = Date.now()
+  await pc.desk.service.call('post', { room: 'lounge', from: 'Newcomer', to: 'Reach', message: 'quick' })
+  await until(() => !outbox(pc).length, 'the outbox emptied')
+  assert.ok(Date.now() - started < 5000, `took ${Date.now() - started} ms`)
+})
+
+test('direct mail is filed in a room of this machine, not a shared one, when the name is joined in both', { timeout: 30_000 }, async t => {
+  const { devices: { mac, pc } } = await world(t)
+  await mac.desk.service.call('create_room', { room: 'a-shared', title: 'Shared', shared: true })
+  await join(mac.desk, 'Both', 'a-shared')
+  await join(mac.desk, 'Both', 'z-local')
+  const other = pc.addProject('garden')
+  await join(other, 'Sender', 'shed')
+  await until(() => pc.sync.directory('Both').some(row => row.joined), 'directory loaded')
+  const sent = await other.service.call('post', { room: 'shed', from: 'Sender', to: 'Both', message: 'fixture' })
+  await until(() => mac.desk.store.history({ room: 'z-local' }).some(row => row.id === sent.message_id), 'filed in z-local')
+  assert.ok(!mac.desk.store.history({ room: 'a-shared' }).some(row => row.id === sent.message_id))
+})
+
+test('a device blocked from a project neither sees the names there nor exchanges direct mail with them', { timeout: 30_000 }, async t => {
+  const { hubDir, devices: { mac, pc } } = await world(t)
+  const device = loadDevice(pc.stateRoot), macId = loadDevice(mac.stateRoot).id
+  await join(mac.desk, 'Secret', 'lobby')
+  await join(mac.tools, 'Open', 'dev')
+  await join(pc.desk, 'PCDesk', 'lounge')
+  const garden = pc.addProject('garden')
+  await join(garden, 'Gardener', 'shed')
+  await until(() => pc.sync.directory('Secret').length && pc.sync.directory('Open').length && mac.sync.directory('PCDesk').length, 'directories loaded')
+  execFileSync(process.execPath, [path.join(import.meta.dirname, 'hub.mjs'), 'block', device.id, 'github.com/dimokol/desk', '--dir', hubDir])
+  const list = async () => (await deviceRequest(device, 'GET', '/v1/names')).names[macId].names.map(row => row.alias)
+  assert.deepEqual(await list(), ['Open'])
+  assert.ok((await deviceRequest(device, 'GET', '/v1/names')).names[macId].names.every(row => row.origin === undefined), 'origins stay on the hub')
+  const send = async (from, to, over = {}) => {
+    const envelope = { id: `block-${Math.random().toString(16).slice(2, 10)}`, from, to, to_device: macId, from_project: 'garden', ts: new Date().toISOString(), body: { plain: 'x' }, ...over }
+    return (await deviceRequest(device, 'POST', '/v1/direct', { messages: [envelope] })).results[envelope.id]
+  }
+  assert.equal((await send('Gardener', 'Secret')).error, 'name not on that device')
+  assert.equal((await send('Gardener', 'Secret', { project: 'desk' })).error, 'name not on that device')
+  assert.ok((await send('Gardener', 'Open')).stored)
+  // Its own sessions in the blocked project get no mail from, and send none to, the other device.
+  assert.equal((await send('PCDesk', 'Open', { from_project: 'desk' })).error, 'sender name not joined on this device')
+  const owner = loadDevice(mac.stateRoot)
+  const toBlocked = { id: 'block-to-pc-1', from: 'Open', to: 'PCDesk', to_device: device.id, from_project: 'tools', ts: new Date().toISOString(), body: { plain: 'x' } }
+  assert.equal((await deviceRequest(owner, 'POST', '/v1/direct', { messages: [toBlocked] })).results[toBlocked.id].error, 'name not on that device')
+  // A session in the blocked project on the other device can't mail the blocked device either.
+  const fromSecret = { ...toBlocked, id: 'block-to-pc-2', from: 'Secret', from_project: 'desk', to: 'Gardener' }
+  assert.equal((await deviceRequest(owner, 'POST', '/v1/direct', { messages: [fromSecret] })).results[fromSecret.id].error, 'sender name not joined on this device')
+})
+
+test('direct mail stored before a block is not handed over after it', { timeout: 30_000 }, async t => {
+  const { hubDir, devices: { mac, pc } } = await world(t)
+  const device = loadDevice(pc.stateRoot)
+  await join(mac.desk, 'Secret', 'lobby')
+  const garden = pc.addProject('garden')
+  await join(garden, 'Gardener', 'shed')
+  await until(() => mac.sync.directory('Gardener').length, 'directory loaded')
+  await pc.sync.stop()
+  const sent = await mac.desk.service.call('post', { room: 'lobby', from: 'Secret', to: 'Gardener', message: 'fixture' })
+  await until(() => !outbox(mac).length, 'stored on the hub')
+  const drained = async () => (await deviceRequest(device, 'GET', '/v1/drain?cursor=0&wait=0')).events.some(event => event.envelope?.id === sent.message_id)
+  assert.ok(await drained())
+  execFileSync(process.execPath, [path.join(import.meta.dirname, 'hub.mjs'), 'block', device.id, 'github.com/dimokol/desk', '--dir', hubDir])
+  assert.ok(!await drained())
+})
+
+test('one idempotency_key: a retry is stored once, and a different post under it is not lost', { timeout: 30_000 }, async t => {
+  const { devices: { mac, pc } } = await world(t)
+  await join(pc.desk, 'Sender', 'lounge')
+  await join(mac.tools, 'ReachOne', 'dev'); await join(mac.tools, 'ReachTwo', 'dev')
+  await until(() => pc.sync.directory('ReachTwo').length, 'directory loaded')
+  const post = (to, message) => pc.desk.service.call('post', { room: 'lounge', from: 'Sender', to, message, idempotency_key: 'key-1' })
+  const first = await post('ReachOne', 'one')
+  assert.equal((await post('ReachOne', 'one')).message_id, first.message_id)
+  await post('ReachTwo', 'two'); await post('ReachOne', 'three')
+  const texts = () => mac.tools.store.history({ room: 'dev' }).map(row => row.message).sort()
+  await until(() => texts().length >= 3, 'all three filed')
+  assert.deepEqual(texts(), ['one', 'three', 'two'])
+})
+
+test('a handoff is carried for a name that joined long ago; a long-closed name without one still drops out', { timeout: 30_000 }, async t => {
+  const { devices: { mac, pc } } = await world(t)
+  const old = await join(pc.desk, 'OldLane', 'work'), idle = await join(pc.desk, 'OldIdle', 'work')
+  await until(() => mac.sync.directory('OldLane').length && mac.sync.directory('OldIdle').length, 'directory loaded')
+  await handOff(pc, pc.desk, 'work', old, 'Next')
+  await pc.desk.service.call('leave_room', { room: 'work', agent: idle.agent })
+  const { stateFile } = projects({ root: pc.chatRoot, stateRoot: pc.stateRoot }).find(p => p.project === 'desk')
+  const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
+  for (const m of Object.values(state.rooms.work.members)) { m.owner_since = 1; delete m.ring_times }
+  fs.writeFileSync(stateFile, JSON.stringify(state), { mode: 0o600 })
+  await until(() => !mac.sync.directory('OldIdle').length, 'OldIdle dropped')
+  await until(() => mac.sync.directory('OldLane').some(row => row.handoff), 'the handoff of OldLane')
+})
+
+test('a block and an unblock reach the other device name list without a restart', { timeout: 30_000 }, async t => {
+  const { hubDir, devices: { mac, pc } } = await world(t)
+  const id = loadDevice(pc.stateRoot).id
+  const cli = command => execFileSync(process.execPath, [path.join(import.meta.dirname, 'hub.mjs'), command, id, 'github.com/dimokol/desk', '--dir', hubDir])
+  await join(mac.desk, 'Secret', 'lobby')
+  await until(() => pc.sync.directory('Secret').length, 'Secret listed')
+  cli('block')
+  await until(() => !pc.sync.directory('Secret').length, 'Secret hidden after the block')
+  cli('unblock')
+  await until(() => pc.sync.directory('Secret').length, 'Secret back after the unblock')
+})
+
+test('names and mail the hub stored without a project origin are kept from a device with blocks', { timeout: 30_000 }, async t => {
+  const { hubDir, devices: { mac, pc } } = await world(t)
+  const device = loadDevice(pc.stateRoot), other = loadDevice(mac.stateRoot)
+  await mac.sync.stop(); await pc.sync.stop()
+  await new Promise(resolve => setTimeout(resolve, 50))
+  const dir = path.join(path.dirname(hubDir), 'old-hub')
+  fs.cpSync(hubDir, dir, { recursive: true }); fs.chmodSync(dir, 0o700)
+  fs.writeFileSync(path.join(dir, 'names.json'), JSON.stringify({ [other.id]: { v: 1, names: [{ alias: 'Old', project: 'desk', joined: true }] } }), { mode: 0o600 })
+  const body = { id: 'old-direct-1', from: 'Old', to: 'PCDesk', to_device: device.id, from_project: 'desk', ts: new Date().toISOString(), body: { plain: 'x' } }
+  fs.writeFileSync(path.join(dir, 'events.jsonl'), JSON.stringify({ seq: 1, type: 'direct', device: other.id, to_device: device.id, envelope: body }) + '\n', { mode: 0o600 })
+  const running = serveHub({ dir, listen: [{ host: '127.0.0.1', port: 0 }] })
+  t.after(() => running.close())
+  const [{ port }] = await running.ready
+  const there = { ...device, hub: { ...device.hub, address: `127.0.0.1:${port}` } }
+  const seen = async () => [(await deviceRequest(there, 'GET', '/v1/names')).names[other.id].names.length, (await deviceRequest(there, 'GET', '/v1/drain?cursor=0&wait=0')).events.length]
+  assert.deepEqual(await seen(), [1, 1])
+  execFileSync(process.execPath, [path.join(import.meta.dirname, 'hub.mjs'), 'block', device.id, 'github.com/else', '--dir', dir])
+  assert.deepEqual(await seen(), [0, 0])
+})
+
+test('a closed name on the other device takes no mail meant for a new session here; naming the project or having heard from it does', { timeout: 30_000 }, async t => {
+  const { devices: { mac, pc } } = await world(t)
+  await join(mac.desk, 'Lead', 'lounge'); await join(mac.desk, 'Peer', 'lounge')
+  const garden = pc.addProject('garden'), shed = pc.addProject('shed')
+  for (const p of [garden, shed]) { await join(p, 'worker-1', 'work'); await p.service.call('leave_room', { room: 'work', agent: 'worker-1' }) }
+  const ended = await join(garden, 'worker-2', 'work')
+  await handOff(pc, garden, 'work', ended, 'worker-3')
+  await until(() => mac.sync.directory('worker-1').length === 2 && mac.sync.directory('worker-2').some(row => row.handoff), 'the closed names listed')
+  for (const to of ['worker-1', 'worker-2']) {
+    const sent = await mac.desk.service.call('post', { room: 'lounge', from: 'Lead', to, message: `start ${to}` })
+    assert.equal(sent.delivery[0].reason, 'not_yet_in_project')
+    if (to === 'worker-1') assert.match(sent.delivery[0].detail, /closed on pc \(project (garden|shed)/)
+    await mac.desk.service.call('join_room', { room: 'lounge', agent: to, session: { id: `${to}-mac`, runtime: 'manual' } })
+    assert.deepEqual((await mac.desk.service.call('inbox', { room: 'lounge', agent: to })).map(row => row.message), [`start ${to}`])
+  }
+  assert.equal(outbox(mac).length, 0)
+
+  // Mate wrote to Lead from the pc and closed: Lead's next post reaches it there, Peer's stays here.
+  await join(garden, 'Mate', 'work')
+  await until(() => mac.sync.directory('Mate').some(row => row.joined) && pc.sync.directory('Lead').some(row => row.joined), 'Mate and Lead listed')
+  await garden.service.call('post', { room: 'work', from: 'Mate', to: 'Lead', message: 'hello' })
+  await until(() => mac.desk.store.history({ room: 'lounge' }).some(row => row.from === 'Mate'), 'hello filed')
+  await garden.service.call('leave_room', { room: 'work', agent: 'Mate' })
+  await until(() => mac.sync.directory('Mate').some(row => !row.joined), 'Mate closed')
+  const known = await mac.desk.service.call('post', { room: 'lounge', from: 'Lead', to: 'Mate', message: 'back to you' })
+  assert.equal(known.device, 'pc')
+  const stranger = await mac.desk.service.call('post', { room: 'lounge', from: 'Peer', to: 'Mate', message: 'start' })
+  assert.equal(stranger.device, undefined)
+})
+
+test('a project blocked on this device stops only that project: the rest keeps syncing, and an unblock brings it back', { timeout: 30_000 }, async t => {
+  const { hubDir, devices: { mac, pc } } = await world(t)
+  const id = loadDevice(pc.stateRoot).id
+  const cli = command => execFileSync(process.execPath, [path.join(import.meta.dirname, 'hub.mjs'), command, id, 'github.com/dimokol/secret', '--dir', hubDir])
+  cli('block')
+  const secret = pc.addProject('secret', 'https://github.com/dimokol/secret')
+  await pc.sync.addProject(secret.store.projectRoot, secret.store)
+  const desk = pc.desk
+  await mac.desk.service.call('create_room', { room: 'bridge', title: 'Bridge', shared: true })
+  await until(() => desk.store.listRooms().some(row => row.room === 'bridge'), 'an allowed shared room on the pc')
+  await join(mac.desk, 'Lead', 'bridge'); await join(desk, 'Desk', 'bridge')
+  await until(() => desk.store.remoteMembers('bridge').some(row => row.alias === 'Lead'), 'members')
+  await desk.service.call('post', { room: 'bridge', from: 'Desk', to: 'Lead', message: 'still here' })
+  await until(() => mac.desk.store.history({ room: 'bridge' }).some(row => row.message === 'still here'), 'a post from the pc')
+  // Refused projects are asked again only now and then, not in a busy loop.
+  const refusals = () => fs.readFileSync(path.join(hubDir, 'audit.log'), 'utf8').split('\n').filter(line => line.includes(`blocked ${id} github.com/dimokol/secret`)).length
+  const before = refusals()
+  await new Promise(resolve => setTimeout(resolve, 1500))
+  assert.ok(refusals() - before <= 2, `asked ${refusals() - before} times`)
+  const there = mac.addProject('secret', 'https://github.com/dimokol/secret')
+  await mac.sync.addProject(there.store.projectRoot, there.store)
+  await there.service.call('create_room', { room: 'ops', title: 'Ops', shared: true })
+  await new Promise(resolve => setTimeout(resolve, 1500))
+  assert.ok(!secret.store.listRooms().length)
+  cli('unblock')
+  await until(() => secret.store.listRooms().some(row => row.room === 'ops'), 'the room after the unblock')
 })
