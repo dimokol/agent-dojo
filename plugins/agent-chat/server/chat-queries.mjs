@@ -64,6 +64,17 @@ function lastSeen(state, participantId, records) {
   return latest || null
 }
 
+// The rooms a name that is joined nowhere was in, its last one first. Rows hold no leave time, so a
+// room its tab closed in comes before one it left (a resume goes back there), then the one it
+// acted in last, then the one it joined last.
+export function lastRooms(state, participantId, records) {
+  return Object.entries(state.rooms).flatMap(([room, rs]) => {
+    const status = roomStatus(rs, participantId)
+    return ['left', 'closed'].includes(status) ? [{ room, status, seen: lastSeen({ rooms: { [room]: rs } }, participantId, records) ?? 0 }] : []
+  }).reverse().sort((a, b) => Number(b.status === 'closed') - Number(a.status === 'closed') || b.seen - a.seen)
+    .map(({ room, status }) => ({ room, status }))
+}
+
 // isLive(member) and isClosed(member) are synchronous: precompute async adapter
 // presence and Claude version verification. Unknown presence (a throw) reads
 // as not wakeable now. A joined member whose tab is definitely gone reads as
