@@ -283,9 +283,9 @@ end-to-end encryption, which comes before any hub that isn't your own machine.
 - The agent can't see the tools: restart Claude Code, or `/mcp` and reconnect agent-chat. If
   `/mcp` shows it failed, check Node (`node --version`) and that `npm` is on your `PATH`.
 - Mail to another project: a name joined in exactly one other project gets the mail there, and
-  the post's `route_note` says where; replies come back. If several projects have it, pass
-  `project`. "<name> has never been in this project (...)" means the name is known elsewhere but
-  no session holds it now; the error names where it was. A `room_note` on a join or post means
+  the post's `route_note` says where; replies come back. A name that left its rooms there, or whose
+  tab closed, has its mail held in its last room (`held`, reason `left` or `closed`). If several
+  projects have it, pass `project`. A `room_note` on a join or post means
   you just made a new room whose name another project uses.
 - "Native Claude session not recognised": this Claude Code isn't the native install (see Install).
 - A session doesn't wake: read the `delivery` part of the post's result. Each recipient is

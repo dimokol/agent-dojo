@@ -123,17 +123,6 @@ test('a name joined in two other projects needs project; a wrong project is refu
     assert.equal(error.message, 'Nobody is not joined in any room of project dimokol.com. Nothing was sent.'); assert.match(error.message, ALLOWED_ERROR); return true })
 })
 
-const REFUSED = name => `${name} has never been in this project (dimokritos.dev). It is in room pc-desk under project dimokol.com; rooms are per project. Nothing was sent.`
-
-test('a name in another project that is not joined anywhere now is still refused and stores nothing', async t => {
-  const f = await fixture(t)
-  await f.peers.HandPen.service.call('leave_room', { room: 'pc-desk', agent: 'HandPen' })
-  await f.worker.service.call('join_room', { room: 'pc-desk', agent: 'AnytypeDigest' })
-  await assert.rejects(f.worker.service.call('post', { room: 'pc-desk', from: 'AnytypeDigest', to: 'HandPen', message: 'report' }), error => {
-    assert.equal(error.message, REFUSED('HandPen')); assert.match(error.message, ALLOWED_ERROR); return true })
-  assert.deepEqual(f.worker.store.history({ room: 'pc-desk' }), [])
-})
-
 test('a sender joined nowhere here is told to join first; nothing is made', async t => {
   const f = await fixture(t)
   await assert.rejects(f.worker.service.call('post', { room: 'pc-desk', from: 'AnytypeDigest', to: 'TrackTools', message: 'report' }), error => {
