@@ -284,7 +284,8 @@ end-to-end encryption, which comes before any hub that isn't your own machine.
   `/mcp` shows it failed, check Node (`node --version`) and that `npm` is on your `PATH`.
 - Mail to another project: a name joined in exactly one other project gets the mail there, and
   the post's `route_note` says where; replies come back. A name that left its rooms there, or whose
-  tab closed, has its mail held in its last room (`held`, reason `left` or `closed`). If several
+  tab closed, has its mail held in its last room (`held`, reason `left` or `closed`), and one whose restored tab isn't opened yet
+  (`unopened`) is asked to start, as for mail inside the project. If several
   projects have it, pass `project`. A `room_note` on a join or post means
   you just made a new room whose name another project uses.
 - "Native Claude session not recognised": this Claude Code isn't the native install (see Install).

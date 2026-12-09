@@ -31,13 +31,17 @@ function fixture(t, { listed = [LANE], reconcile = true } = {}) {
     unopened: () => unopenedSnapshot({ dir: unopened }), requestResume: session => requestResume(session, { dir: requests }) })
   const adapters = createAdapters({ requireProcessIdentity: false, verifiedClaudeVersion: () => true, stateRoot })
   const sender = createService({ store, adapters, env: {}, reconcileEveryMs: reconcile ? 0 : 1e9 })
-  t.after(() => { sender.close(); fs.rmSync(dir, { recursive: true, force: true }) })
+  const services = [sender]
+  t.after(() => { for (const service of services) service.close(); fs.rmSync(dir, { recursive: true, force: true }) })
   const requested = () => { try { return fs.readdirSync(requests).filter(name => name.endsWith('.json')) } catch { return [] } }
-  return { dir, store, sender, requests, requested }
+  return { dir, store, sender, services, requests, requested }
 }
 async function setup(f, sessionId = LANE) {
   await f.sender.call('create_room', { room: 'r', title: 'r' })
   await f.sender.call('join_room', { room: 'r', agent: 'Sender', session: { id: 'Sender', runtime: 'manual' } })
+  return setupLane(f, sessionId)
+}
+function setupLane(f, sessionId = LANE) {
   // pid 1 is live, but this start time never matches: the server's reconcile deactivates the lane,
   // the way it does every lane after a VS Code relaunch.
   return f.store.join({ room: 'r', agent: 'Lane', session: { id: sessionId, runtime: 'claude', claudeVersion: '2.1.296', profileHome: f.dir,
@@ -196,4 +200,48 @@ test('a joined offline lane with a broadcast and a direct message pending asks f
   const [held] = await controller.dispatch('r')
   assert.equal(held.detail, unopenedRequestedDetail)
   assert.deepEqual(f.requested(), [`${LANE}.json`])
+})
+
+const offline = { async deliver() { return { offline: true, attempted: false, status: 'pending', reason: 'closed', detail: 'offline' } } }
+// Mail from another project: the lane's project is the fixture's, the sender posts from a second one.
+async function across(t, options) {
+  const f = fixture(t, options)
+  await f.sender.call('create_room', { room: 'r', title: 'r' })
+  // The lane is joined, then (gone) its project notices the dead process before any mail arrives.
+  const lane = async ({ gone }) => { const member = await setupLane(f); if (gone) f.store.deactivateSession(member.session.id, member.session) }
+  const projectRoot = path.join(f.dir, 'second'); fs.mkdirSync(projectRoot)
+  const store = createStore({ root: path.join(f.dir, 'chats'), projectRoot, stateRoot: f.store.stateRoot, ...f.store.unopenedHooks })
+  const second = createService({ store, adapters: offline, env: {}, reconcileEveryMs: 1e9 })
+  f.services.push(second)
+  await second.call('create_room', { room: 'work', title: 'work' })
+  await second.call('join_room', { room: 'work', agent: 'Far', session: { id: 'Far', runtime: 'manual' } })
+  return { ...f, lane, send: extra => second.call('post', { room: 'work', from: 'Far', to: 'Lane', message: 'from afar', ...extra }) }
+}
+
+for (const gone of [false, true]) {
+  const when = gone ? 'after its project saw it close' : 'while its project still has it joined'
+  test(`direct mail from another project asks for the unopened tab, ${when}`, async t => {
+    const f = await across(t); await f.lane({ gone })
+    const posted = await f.send()
+    assert.deepEqual([posted.project, posted.room], ['project', 'r'])
+    assert.deepEqual(posted.delivery, [{ agent: 'Lane', state: 'held', reason: 'unopened', detail: unopenedRequestedDetail }])
+    assert.deepEqual(f.requested(), [`${LANE}.json`])
+    assert.equal(posted.note, undefined)
+    if (gone) assert.match(posted.route_note, /its tab in room r under project project isn't opened yet, so this is held there until it is back/)
+  })
+  test(`fyi mail from another project asks for nothing, ${when}`, async t => {
+    const f = await across(t); await f.lane({ gone })
+    await f.send({ fyi: true })
+    assert.deepEqual(f.requested(), [])
+  })
+}
+
+test('mail from another project to a tab that is really closed, or a name that left, asks for nothing', async t => {
+  const closed = await across(t, { listed: [OTHER] }); await closed.lane({ gone: true })
+  assert.equal(row(await closed.send()).reason, 'closed')
+  assert.deepEqual(closed.requested(), [])
+  const left = await across(t); await left.lane({ gone: false })
+  left.store.leave({ room: 'r', agent: 'Lane', sessionId: LANE })
+  assert.equal(row(await left.send()).reason, 'left')
+  assert.deepEqual(left.requested(), [])
 })
