@@ -7,7 +7,7 @@ import { identifier, slug, roomFromTitle, checkRoomFolder, canonicalRoot, projec
 import { createLogReader } from './canonical-log.mjs'
 import { distribution } from './distribution.mjs'
 import { syncNotices, syncNameCache } from './notices.mjs'
-import { members as memberRows, unreadReport as unreadRows, sentReport, absentReason, receiptView } from './chat-queries.mjs'
+import { members as memberRows, unreadReport as unreadRows, sentReport, absentReason, lastRooms, receiptView } from './chat-queries.mjs'
 
 import { validState, stateDamage } from './store-schema.mjs'
 import { participantId, initializeParticipants, nameOwner, registerParticipant, renameParticipant, adoptClosedName, adoptClosedNameAsRename, reclaimRetired, settleParked, takeBackName, carryOverClear, adoptUnresolved, completed } from './participant-identity.mjs'
@@ -36,7 +36,10 @@ function validatePost({ room, from, to = 'all', channel = 'main', message, reply
   return { room, from, to, channel, message, reply_to, idempotency_key, policy: postPolicy({ to, fyi, urgent }), ...(from_project ? { from_project } : {}) }
 }
 
-export function createStore({ root: givenRoot, projectRoot, stateRoot = path.join(givenRoot, '.runtime'), now = Date.now }) {
+// unopened() returns a predicate over a member's session: true when a tab Terminal Resume restored
+// is waiting to resume it (unopened-tabs.mjs). Each query takes one fresh read, outside the lock.
+export function createStore({ root: givenRoot, projectRoot, stateRoot = path.join(givenRoot, '.runtime'), now = Date.now, unopened = () => () => false, requestResume = () => 'unavailable' }) {
+  const unopenedNow = () => { try { return unopened() } catch { return () => false } }
   const root = canonicalRoot(givenRoot)
   ensureDirectory(stateRoot)
   if (hasModeBits(fs.statSync(stateRoot), 0o077)) throw new Error('operational state directory must be private')
@@ -559,6 +562,19 @@ export function createStore({ root: givenRoot, projectRoot, stateRoot = path.joi
         return { room, agent: member.agent }
       })
     },
+    // The unopened-tab hooks this store was given, for a store opened on another project.
+    unopenedHooks: { unopened, requestResume },
+    // True when a restored tab is waiting to resume this session (not opened yet).
+    isUnopened(session) { return unopenedNow()(session) === true },
+    // Wake on mail: ask Terminal Resume to resume this unopened session's tab.
+    requestResume(session) { try { return requestResume(session) } catch { return 'unavailable' } },
+    // The same for a name not joined in the room: its row there names the session.
+    requestResumeFor({ room, name }) {
+      identifier(room, 'room'); identifier(name, 'agent')
+      const session = transact(state => { const id = owner(state, name)?.id; return id ? Object.values(state.rooms[room]?.members ?? {}).find(row => row.participant_id === id)?.session ?? null : null })
+      if (!session || unopenedNow()(session) !== true) return 'unavailable'
+      try { return requestResume(session) } catch { return 'unavailable' }
+    },
     deactivateSession(sessionId, expected = {}, reason = 'session_closed') {
       return transact(state => {
         for (const rs of Object.values(state.rooms)) for (const member of Object.values(rs.members)) {
@@ -577,8 +593,8 @@ export function createStore({ root: givenRoot, projectRoot, stateRoot = path.joi
       return transact((state) => Object.values(state.rooms[room]?.members || {}).filter((member) => member.joined).map((member) => structuredClone(member)))
     },
     // Read-only reports for the members and unread tools. isLive must be synchronous.
-    memberReport({ room, isLive, isClosed }) { identifier(room, 'room'); return transact(state => memberRows(state, room, now(), isLive, records, isClosed)) },
-    unreadReport() { return transact(state => unreadRows(state, now(), records)) },
+    memberReport({ room, isLive, isClosed }) { identifier(room, 'room'); const isUnopened = unopenedNow(); return transact(state => memberRows(state, room, now(), isLive, records, isClosed, isUnopened)) },
+    unreadReport() { const isUnopened = unopenedNow(); return transact(state => unreadRows(state, now(), records, isUnopened)) },
     pending({ room, agent, sessionId, participantId }) {
       return transact((state) => {
         const member = requireMember(state, room, agent, sessionId, participantId)
@@ -685,7 +701,8 @@ export function createStore({ root: givenRoot, projectRoot, stateRoot = path.joi
     },
     // Mail this joined session sent in the room, newest last, with each recipient's state.
     sentStatus({ room, agent, sessionId, participantId }) {
-      return transact(state => sentReport(state, room, requireMember(state, room, agent, sessionId, participantId).participant_id, records))
+      const isUnopened = unopenedNow()
+      return transact(state => sentReport(state, room, requireMember(state, room, agent, sessionId, participantId).participant_id, records, 20, isUnopened))
     },
     hasRoom(room) { identifier(room, 'room'); return roomExists(room) },
     // Whether this name was ever used in this project: owned now or before (nameOwners keeps
@@ -716,10 +733,16 @@ export function createStore({ root: givenRoot, projectRoot, stateRoot = path.joi
     isStoredRetry({ room, from, idempotency_key }) { identifier(room, 'room'); return roomExists(room) && transact(state => Boolean(storedRetry(state, records(room), from, idempotency_key))) },
     // The current name of whoever owns `name` now: a renamed session for its reserved old name.
     ownerName(name) { identifier(name, 'agent'); return transact(state => owner(state, name)?.name ?? null) },
-    // 'closed' or 'not_in_room', for direct mail to a name that is not joined in the room.
+    // 'closed', 'unopened' or 'not_in_room', for direct mail to a name that is not joined in the room.
     absentReason({ room, name }) {
       identifier(room, 'room'); identifier(name, 'agent')
-      return transact(state => absentReason(state, state.rooms[room], owner(state, name)?.id))
+      const isUnopened = unopenedNow()
+      return transact(state => absentReason(state, state.rooms[room], owner(state, name)?.id, undefined, isUnopened))
+    },
+    // Where mail for a name joined nowhere here waits (server.mjs's cross-project mail).
+    lastRooms(name) {
+      identifier(name, 'agent')
+      return transact(state => { const id = owner(state, name)?.id; return id ? lastRooms(state, id, records) : [] })
     },
     deliveryStatus({ room, agent } = {}) {
       if (room) identifier(room, 'room'); if (agent) identifier(agent, 'agent')
