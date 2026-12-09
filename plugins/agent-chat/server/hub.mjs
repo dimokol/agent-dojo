@@ -5,6 +5,11 @@
 //   node hub.mjs invite [--dir <folder>] --address host:port       one-time pairing code, 10 minutes
 //   node hub.mjs devices [--dir <folder>]
 //   node hub.mjs revoke <device id> [--dir <folder>]
+//   node hub.mjs block <device id> <project prefix>... [--dir <folder>]    e.g. github.com/<owner>
+//   node hub.mjs unblock <device id> <project prefix>... [--dir <folder>]
+//
+// A block keeps a device out of every project under a prefix (an owner or a single repo): the hub
+// refuses to subscribe it, make rooms there, join or post there, and never drains those events to it.
 //
 // It never connects out. Devices pair once with an invite code, then sign every request; the hub
 // signs every answer. Each device long-polls GET /v1/drain with its cursor (the last hub sequence it
@@ -68,6 +73,9 @@ export function createInvite(dir, { address, now = Date.now() }) {
   return encodeInvite({ address, hubKey: publicKey, secret, expires })
 }
 
+// A prefix matches the project itself or anything under it: github.com/acme blocks
+// github.com/acme/app, never github.com/acme-other.
+export const blockedBy = (prefixes, project) => Array.isArray(prefixes) && typeof project === 'string' && prefixes.some(p => project === p || project.startsWith(p + '/'))
 const name64 = value => String(value ?? '').replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 64) || 'device'
 const lower = text => String(text).toLowerCase()
 
@@ -125,7 +133,9 @@ export function createHub({ dir = defaultHubDir(), now = Date.now, log = () => {
     for (const waiter of [...waiters]) waiter.check()
     return full
   }
-  const follows = (device, project) => devices[device]?.projects?.includes(project)
+  const blocked = (device, project) => blockedBy(devices[device]?.blocked, project)
+  const follows = (device, project) => devices[device]?.projects?.includes(project) && !blocked(device, project)
+  const refuse = (device, project) => { audit(`blocked ${device} ${project}`); return [403, { error: 'project blocked for this device on the hub' }] }
   const devicesView = () => Object.fromEntries(Object.entries(devices).filter(([, d]) => !d.revoked).map(([id, d]) => [id, { name: d.name, last_seen: lastSeen.get(id) ?? null, seen_ms_ago: lastSeen.has(id) ? now() - lastSeen.get(id) : null }]))
   const pending = (device, cursor) => events.filter(event => event.seq > cursor && follows(device, event.project)).slice(0, DRAIN_BATCH)
   const takeToken = device => {
@@ -162,6 +172,7 @@ export function createHub({ dir = defaultHubDir(), now = Date.now, log = () => {
     },
     'POST /v1/projects': (device, body) => {
       if (!validProject(body?.project)) return [400, { error: 'invalid project' }]
+      if (blocked(device, body.project)) return refuse(device, body.project)
       const d = devices[device]
       if (!d.projects.includes(body.project)) { d.projects.push(body.project); saveDevices() }
       return [200, { head: head(), events: events.filter(event => event.project === body.project), devices: devicesView() }]
@@ -169,6 +180,7 @@ export function createHub({ dir = defaultHubDir(), now = Date.now, log = () => {
     'POST /v1/rooms': (device, body) => {
       if (!validProject(body?.project) || typeof body.title !== 'string' || !body.title.trim() || body.title.length > 200) return [400, { error: 'invalid room' }]
       try { identifier(body.room, 'room') } catch { return [400, { error: 'invalid room' }] }
+      if (blocked(device, body.project)) return refuse(device, body.project)
       if (rooms.has(roomKey(body.project, body.room))) return [409, { error: 'shared room already exists' }]
       const d = devices[device]
       if (!d.projects.includes(body.project)) { d.projects.push(body.project); saveDevices() }
@@ -177,6 +189,7 @@ export function createHub({ dir = defaultHubDir(), now = Date.now, log = () => {
     'POST /v1/members': (device, body) => {
       const entry = body && rooms.get(roomKey(body.project, body.room))
       if (!entry) return [404, { error: 'no such shared room' }]
+      if (blocked(device, entry.project)) return refuse(device, entry.project)
       try { identifier(body.alias, 'agent') } catch { return [400, { error: 'invalid alias' }] }
       const held = entry.members.get(lower(body.alias))
       if (held && held.device !== device) return [409, { error: 'alias held by another device', holder: devices[held.device]?.name ?? held.device }]
@@ -194,6 +207,7 @@ export function createHub({ dir = defaultHubDir(), now = Date.now, log = () => {
         if (earlier) { results[envelope.id] = earlier.device === device ? { stored: earlier.seq } : { error: 'message id taken' }; continue }
         const entry = rooms.get(roomKey(envelope.project, envelope.room))
         if (!entry) { results[envelope.id] = { error: 'no such shared room' }; continue }
+        if (blocked(device, entry.project)) { audit(`blocked ${device} ${entry.project}`); results[envelope.id] = { error: 'project blocked for this device on the hub' }; continue }
         // A device posts only under aliases it holds in that room.
         const sender = entry.members.get(lower(envelope.from))
         if (!sender || sender.device !== device) { results[envelope.id] = { error: 'sender alias not held by this device' }; continue }
@@ -331,12 +345,22 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       process.stderr.write('Single use, valid 10 minutes. Pass it by hand, never through git.\n')
     } else if (command === 'devices') {
       const devices = readJson(path.join(dir, 'devices.json'), {})
-      for (const [id, d] of Object.entries(devices)) process.stdout.write(`${id}  ${d.name}  paired ${d.paired_at}${d.revoked ? '  REVOKED' : ''}  projects: ${d.projects.join(', ') || '-'}\n`)
+      for (const [id, d] of Object.entries(devices)) process.stdout.write(`${id}  ${d.name}  paired ${d.paired_at}${d.revoked ? '  REVOKED' : ''}  projects: ${d.projects.join(', ') || '-'}${d.blocked?.length ? `  blocked: ${d.blocked.join(', ')}` : ''}\n`)
     } else if (command === 'revoke') {
       const file = path.join(dir, 'devices.json'), devices = readJson(file, {}), id = options.rest[0]
       if (!devices[id]) throw new Error(`no device ${id}`)
       devices[id].revoked = new Date().toISOString(); atomicJson(file, devices)
       process.stdout.write(`revoked ${id}\n`)
-    } else throw new Error('usage: hub.mjs serve|invite|devices|revoke [--dir <folder>]')
+    } else if (command === 'block' || command === 'unblock') {
+      const file = path.join(dir, 'devices.json'), devices = readJson(file, {}), [id, ...prefixes] = options.rest
+      if (!devices[id]) throw new Error(`no device ${id}`)
+      if (!prefixes.length) throw new Error(`${command} needs one or more project prefixes, like github.com/<owner>`)
+      const clean = prefixes.map(p => String(p).toLowerCase().replace(/\/+$/, ''))
+      for (const p of clean) if (!/^[a-z0-9.-]+(\/[a-z0-9._~-]+)*$/.test(p)) throw new Error(`not a project prefix: ${p}`)
+      const now = new Set(devices[id].blocked ?? [])
+      for (const p of clean) command === 'block' ? now.add(p) : now.delete(p)
+      devices[id].blocked = [...now].sort(); atomicJson(file, devices)
+      process.stdout.write(`${id} blocked: ${devices[id].blocked.join(', ') || '-'}\n`)
+    } else throw new Error('usage: hub.mjs serve|invite|devices|revoke|block|unblock [--dir <folder>]')
   } catch (error) { process.stderr.write(`${error.message}\n`); process.exit(1) }
 }
