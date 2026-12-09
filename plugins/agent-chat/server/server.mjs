@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import './runtime.mjs'
+import { unopenedSnapshot, unopenedDir as defaultUnopenedDir, resumeRequestsDir, requestResume, unopenedDetail, unopenedRequestedDetail } from './unopened-tabs.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
@@ -851,12 +852,17 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
             const remote = remoteRows(args.room, to)
             delivery.push(...remote)
             if (!isBroadcast(to) && !remote.length && !delivery.some(row => row.agent?.toLowerCase() === current.toLowerCase()) &&
-                !store.members({ room: args.room }).some(member => member.agent.toLowerCase() === current.toLowerCase()))
-              delivery.push({ ...(store.absentReason({ room: args.room, name: to }) === 'closed'
+                !store.members({ room: args.room }).some(member => member.agent.toLowerCase() === current.toLowerCase())) {
+              const absent = store.absentReason({ room: args.room, name: to })
+              // fyi mail waits for the tab; direct mail that would ring asks for it to resume.
+              const asked = absent === 'unopened' && args.fyi !== true && store.requestResumeFor({ room: args.room, name: to }) !== 'unavailable'
+              delivery.push({ ...(absent === 'unopened' ? { agent: current, state: 'held', reason: 'unopened', detail: asked ? unopenedRequestedDetail : unopenedDetail }
+                : absent === 'closed'
                 ? { agent: current, state: 'held', reason: 'closed', detail: 'Its tab closed; the mail waits until that name is back in this room.' }
                 : nameKnownHere(to) ? { agent: current, state: 'held', reason: 'not_in_room', detail: 'Not in this room now (left, elsewhere or never joined); the mail waits until that name is back in it.' }
                 : { agent: current, state: 'held', reason: 'not_yet_in_project', detail: `Nobody named ${to} has joined any room in this project (${store.project}) yet; the mail waits until a session joins under that name. Rooms are per project.` }),
                 ...(renamed ? { note: `sent to ${current} (renamed from ${to})` } : {}) })
+            }
           } catch { delivery = [{ agent: null, state: 'held', reason: 'not_run', detail: 'Delivery did not run; the post is stored and is routed on the next post or read in this room.' }] }
           return { ...result, ...naming, delivery, ...(delivery.some(row => row.state !== 'held') ? { note: senderNote } : {}) }
         }
@@ -979,7 +985,12 @@ export async function openConnection({ env = process.env, proc = ownProcess(), s
   // lost that race while many tabs restored at once, so the bound is generous.
   let scope
   try { scope = await scopeOf(proc.cwd, { strict: true, timeoutMs: 10_000 }) } catch { scope = await scopeOf(proc.cwd, { strict: true, timeoutMs: 10_000 }) }
-  const store = createStore({ root, projectRoot: scope, stateRoot: env.AGENT_CHAT_STATE_ROOT || path.join(os.homedir(), '.local', 'state', 'agent-chat') })
+  // Tabs Terminal Resume restored but that are not opened yet read 'unopened' instead of closed.
+  // Direct mail to such a lane asks Terminal Resume to resume its tab (wake on mail).
+  const unopenedDir = env.AGENT_CHAT_UNOPENED_DIR || defaultUnopenedDir()
+  const requestsDir = env.AGENT_CHAT_RESUME_REQUESTS_DIR || resumeRequestsDir()
+  const store = createStore({ root, projectRoot: scope, stateRoot: env.AGENT_CHAT_STATE_ROOT || path.join(os.homedir(), '.local', 'state', 'agent-chat'),
+    unopened: () => unopenedSnapshot({ dir: unopenedDir }), requestResume: session => requestResume(session, { dir: requestsDir }) })
   const adapters = createAdapters({ stateRoot: store.stateRoot, verifiedClaudeVersion: (version, options) => isVerifiedVersion(version, { ...options, env: versionEnv(env) }),
     wake: wakeMode(env), wakeDir: defaultWakeDir(env) })
   if (wakeMode(env) === 'hook') sweepWakeFilesSoon(env)
