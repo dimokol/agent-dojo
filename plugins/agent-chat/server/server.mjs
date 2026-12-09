@@ -6,7 +6,7 @@ import path from 'node:path'
 import os from 'node:os'
 import readline from 'node:readline'
 import { fileURLToPath } from 'node:url'
-import { randomUUID } from 'node:crypto'
+import { randomUUID, createHash } from 'node:crypto'
 import { createAdapters, validateSession } from './adapters.mjs'
 import { createController } from './controller.mjs'
 import { tools } from './tools.mjs'
@@ -87,7 +87,7 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
   // What a model needs to read and answer a message. Participant IDs, the broadcast audience,
   // idempotency keys and receipts stay on disk, and default values are left out: on a short
   // message they were most of the tokens.
-  const messageView = ({ message_id, id, ts, from, from_project, to, channel, reply_to, message, fyi, urgent }) => ({ message_id: message_id ?? id, ts, from, ...(from_project ? { from_project } : {}), to,
+  const messageView = ({ message_id, id, ts, from, from_project, from_device, to, channel, reply_to, message, fyi, urgent }) => ({ message_id: message_id ?? id, ts, from, ...(from_project ? { from_project } : {}), ...(from_device ? { from_device } : {}), to,
     ...(channel && channel !== 'main' ? { channel } : {}), ...(reply_to ? { reply_to } : {}), message, ...(fyi ? { fyi } : {}), ...(urgent ? { urgent } : {}) })
   // Per recipient: rung (Claude socket written), queued (Codex) or held with a reason. Only a
   // held row explains itself; a rung or queued one is covered by the post's note.
@@ -229,6 +229,34 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
     return { project, room, held: status }
   }
   const pickRoom = (rows, room) => (rows.find(row => row.room.toLowerCase() === String(room).toLowerCase()) ?? rows[0]).room
+  // Direct mail (2026-12-06): a name held only on another device, in any room or project there,
+  // goes through the hub to that device, and a reply comes back the same way. Local rooms win.
+  const directRows = to => { try { return currentSync()?.directory?.(to) ?? [] } catch { return [] } }
+  // Its device says the name handed off or closed itself: the post is refused as one here would be.
+  const refuseRemoteHandoff = row => { if (row?.handoff && !row.joined) throw new Error(handoffRefusal(row.handoff)) }
+  // A closed name there may share its name with a session about to start here, so its mail goes
+  // there only when the caller names the project or that session wrote to this one before. With a
+  // handoff recorded in this same project, the post is refused as a name here would be.
+  const wroteBefore = (row, from) => {
+    try {
+      return store.listRooms().some(({ room }) => store.history({ room, limit: 10000 }).some(record => record.from_device && String(record.from_id ?? '').split(':')[1] === row.device &&
+        record.from_project === row.project && record.from.toLowerCase() === row.alias.toLowerCase() && String(record.to).toLowerCase() === String(from).toLowerCase()))
+    } catch { return false }
+  }
+  const directRoute = (to, { project, from, closed = false }) => {
+    let rows = directRows(to)
+    if (project !== undefined) rows = rows.filter(row => row.project === project)
+    if (rows.some(row => row.joined)) rows = rows.filter(row => row.joined)
+    else if (!closed) rows = rows.filter(row => (row.handoff && row.project === store.project) || wroteBefore(row, from))
+    const places = [...new Map(rows.map(row => [`${row.device}/${row.project}`, row])).values()]
+    if (places.length > 1) throw new Error(`${to} is joined in more than one project (${places.slice(0, 3).map(row => `${row.project} on ${row.device_name}`).join(', ')}); pass project to choose. Nothing was sent.`)
+    refuseRemoteHandoff(places[0])
+    return places.length ? { direct: true, device: places[0].device, device_name: places[0].device_name, project: places[0].project, joined: places[0].joined } : null
+  }
+  const closedThere = to => {
+    const row = directRows(to).find(entry => !entry.joined && !entry.handoff)
+    return row ? ` A session of that name closed on ${row.device_name} (project ${row.project}); pass project to send it there instead.` : ''
+  }
   const crossRoute = args => {
     const to = args.to
     if (typeof to !== 'string' || isBroadcast(to)) return null
@@ -236,41 +264,86 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
     if (args.project !== undefined) identifier(args.project, 'project')
     if (args.project !== undefined && args.project !== store.project) {
       const seen = seenElsewhere(to).filter(row => row.project === args.project), rows = seen.filter(row => row.joined)
+      if (rows.some(row => row.local)) return { project: args.project, room: pickRoom(rows.filter(row => row.local), args.room) }
+      // Joined on another device comes before closed here, and closed here before closed there.
       const [left] = rows.length ? [] : leftIn(to, seen.map(row => row.project))
+      const direct = directRoute(to, { project: args.project, closed: !left })
+      if (direct) return direct
       if (left) return heldRoute(to, left)
       if (!rows.length) throw new Error(`${to} is not joined in any room of project ${args.project}. Nothing was sent.`)
       return { project: args.project, room: pickRoom(rows, args.room) }
     }
-    if (args.project === store.project) return null
-    try { if (store.sharedRoom(args.room)) return null } catch { return null }
-    // A reply to mail that came from another project goes back there.
+    // This project named: a name never seen here may be in the other device's copy of it. A shared
+    // room spans both copies, so its mail stays there.
+    if (args.project === store.project) {
+      try { if (store.sharedRoom(args.room)) return null } catch { return null }
+      return nameKnownHere(to) ? null : directRoute(to, { project: args.project, closed: true })
+    }
+    // A reply to mail that came from another project, or another device, goes back there.
     let replyProject
     if (args.reply_to) {
       let origin
       try { origin = store.history({ room: args.room, limit: 10000 }).find(row => (row.message_id ?? row.id) === args.reply_to) } catch {}
+      if (origin?.from_device && origin.from.toLowerCase() === to.toLowerCase()) {
+        const device = String(origin.from_id ?? '').split(':')[1]
+        const row = directRows(to).find(r => r.device === device && r.project === origin.from_project)
+        refuseRemoteHandoff(row)
+        if (device) return { direct: true, device, device_name: origin.from_device, project: origin.from_project, joined: row ? row.joined : true }
+      }
       if (origin?.from_project && origin.from.toLowerCase() === to.toLowerCase()) {
         const rows = joinedElsewhere(to).filter(row => row.project === origin.from_project)
         if (rows.length) return { project: origin.from_project, room: pickRoom(rows, args.room) }
         replyProject = origin.from_project
       }
     }
+    // A post in a shared room stays there: a name not known yet may be a session on another device
+    // that joins later. Only project, or a reply to mail that came from elsewhere, crosses.
+    try { if (store.sharedRoom(args.room) && !(replyProject && leftIn(to, [replyProject]).length)) return null } catch { return null }
     if (nameKnownHere(to)) return null
-    const seen = seenElsewhere(to), rows = seen.filter(row => row.joined)
-    const projects = [...new Set(rows.map(row => row.project))]
+    const seen = seenElsewhere(to), rows = seen.filter(row => row.joined), local = rows.filter(row => row.local)
+    const projects = [...new Set((local.length ? local : rows).map(row => row.project))]
+    if (local.length && projects.length > 1) throw new Error(`${to} is joined in more than one project (${projects.slice(0, 3).join(', ')}); pass project to choose. Nothing was sent.`)
+    if (local.length) return { project: projects[0], room: pickRoom(local, args.room) }
+    const direct = directRoute(to, { from: args.from })
+    if (direct) return direct
     if (projects.length > 1) throw new Error(`${to} is joined in more than one project (${projects.slice(0, 3).join(', ')}); pass project to choose. Nothing was sent.`)
     if (projects.length) return { project: projects[0], room: pickRoom(rows, args.room) }
     const left = leftIn(to, seen.map(row => row.project)), chosen = left.find(row => row.project === replyProject) ?? left[0]
     if (left.length > 1 && chosen.project !== replyProject) throw new Error(`${to} left or closed in more than one project (${left.slice(0, 3).map(row => row.project).join(', ')}); pass project to choose. Nothing was sent.`)
     return chosen ? heldRoute(to, chosen) : null
   }
-  const crossPost = async (args, route) => {
-    // The sender posts under its name in this project, and must be joined here so a reply can reach it.
+  // The sender posts under its name in this project, and must be joined here so a reply can reach it.
+  const senderHere = args => {
     let from = bindings.has(key(args.room, args.from)) ? identity(args.room, args.from).agent : null
     if (!from && nativeSession) {
       const own = store.memberships().find(member => member.joined && participantId(member.session) === participantId(nativeSession))
       from = own?.agent ?? null
     }
     if (!from) throw new Error(`join a room in ${store.project} first, so a reply from ${args.to} can reach you. Nothing was sent.`)
+    return from
+  }
+  const directPost = (args, route) => {
+    const from = senderHere(args)
+    if (typeof args.message !== 'string' || !args.message.trim() || args.message.length > 200_000) throw new Error('message must contain 1 to 200000 characters')
+    if (args.reply_to != null && (typeof args.reply_to !== 'string' || args.reply_to.length > 128)) throw new Error('invalid reply_to')
+    const sync = currentSync()
+    // A reply can find its way back here with no sync engine: this machine was unpaired since.
+    if (!sync) throw new Error(`${args.to} is on ${route.device_name}, and this machine is not connected to the agent-chat hub. Nothing was sent.`)
+    // A retry with the same idempotency_key makes the same message ID, which the hub stores once. The
+    // recipient and text are part of it: the hub would drop a different post under that ID as a retry.
+    const hex = args.idempotency_key ? createHash('sha256').update(`${store.project}\0${from}\0${args.idempotency_key}\0${route.device}\0${route.project}\0${args.to}\0${args.message}`).digest('hex') : null
+    const id = hex ? `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}` : randomUUID()
+    sync.queueDirect({ id, from, to: args.to, to_device: route.device, from_project: store.project, ...(route.project ? { project: route.project } : {}),
+      reply_to: args.reply_to ?? null, ts: new Date().toISOString(), ...(args.fyi ? { fyi: true } : {}), body: { plain: args.message } })
+    const delivery = [{ agent: args.to, device: route.device_name, ...(route.joined ? sync.outlook(route.device)
+      : { state: 'held', reason: 'closed', detail: `Its tab on ${route.device_name} is closed; the mail waits there until that name is back.` }) }]
+    return { room: args.room, message_id: id, project: route.project, device: route.device_name,
+      route_note: `${args.to} is on ${route.device_name} (project ${route.project}); this went there through the hub. A reply comes back to you here.`,
+      delivery, ...(delivery.some(row => row.state !== 'held') ? { note: senderNote } : {}) }
+  }
+  const crossPost = async (args, route) => {
+    if (route.direct) return directPost(args, route)
+    const from = senderHere(args)
     const other = otherProject(route.project)
     // The hub takes a shared room's post only from a name held there, so mail from another project
     // would wait in the outbox for good (2026-12-04, a post to PCDesk). A room on this machine where
@@ -278,6 +351,9 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
     const shared = room => { try { return Boolean(other.store.sharedRoom(room)) } catch { return true } }
     if (shared(route.room)) {
       const local = other.store.memberships().filter(row => row.joined && row.agent.toLowerCase() === args.to.toLowerCase() && !shared(row.room)).map(row => ({ room: row.room }))
+      // With none, the name may be held on another device: mail goes there directly.
+      const direct = local.length ? null : directRoute(args.to, { project: route.project, from: args.from, closed: args.project !== undefined })
+      if (direct) return directPost(args, direct)
       if (!local.length) throw new Error(`${args.to} is reachable only in shared room ${route.room} of project ${route.project}, and the hub does not carry mail from another project yet; post from a session joined there. Nothing was sent.`)
       route = { ...route, room: pickRoom(local, args.room) }
     }
@@ -791,6 +867,7 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
           // An explicit join under a handed-off name, by anyone, ends its record.
           try { clearHandoffs(store.stateRoot, store.project, [member.agent]) } catch {}
           const hold = await holdSharedName(args.room, member)
+          currentSync()?.nudge?.()
           const delivery = await controller.dispatch(args.room)
           return { room: args.room, agent: member.agent, ...naming, participant_id:member.participant_id, owner_since:member.owner_since, after_cursor: member.after_cursor, delivery: deliveryView(delivery),
             ...(hold === 'pending' ? { hub_note: pendingNote(args.room, member.agent) } : {}), ...newRoomNote(args.room, existed) }
@@ -834,6 +911,7 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
             const joined = chosenJoin({ room: args.room }, nativeSession, args.from, args.title || args.room)
             bind(args.room, joined.member, args.from)
             const hold = await holdSharedName(args.room, joined.member)
+            currentSync()?.nudge?.()
             // The post result's note belongs to delivery, so the naming and hub notes have their own keys.
             naming = { ...(joined.naming.requested ? { requested: joined.naming.requested } : {}), ...(joined.naming.note ? { name_note: joined.naming.note } : {}),
               ...(hold === 'pending' ? { hub_note: pendingNote(args.room, joined.member.agent) } : {}), ...newRoomNote(args.room, existed) }
@@ -865,7 +943,7 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
                 : absent === 'closed'
                 ? { agent: current, state: 'held', reason: 'closed', detail: 'Its tab closed; the mail waits until that name is back in this room.' }
                 : nameKnownHere(to) ? { agent: current, state: 'held', reason: 'not_in_room', detail: 'Not in this room now (left, elsewhere or never joined); the mail waits until that name is back in it.' }
-                : { agent: current, state: 'held', reason: 'not_yet_in_project', detail: `Nobody named ${to} has joined any room in this project (${store.project}) yet; the mail waits until a session joins under that name. Rooms are per project.` }),
+                : { agent: current, state: 'held', reason: 'not_yet_in_project', detail: `Nobody named ${to} has joined any room in this project (${store.project}) yet; the mail waits until a session joins under that name. Rooms are per project.${store.sharedRoom(args.room) ? '' : closedThere(to)}` }),
                 ...(renamed ? { note: `sent to ${current} (renamed from ${to})` } : {}) })
             }
           } catch { delivery = [{ agent: null, state: 'held', reason: 'not_run', detail: 'Delivery did not run; the post is stored and is routed on the next post or read in this room.' }] }
@@ -955,7 +1033,7 @@ const MAYBE_SEEN = 'Mail marked maybe_seen may have been shown to you before a r
 const NOT_JOINED = 'Not joined to this room from this tab; call join_room first. Your chat name can differ from the tab name; members lists the names in a room.'
 // Errors the caller can act on pass through word for word. Each is a fixed text, so no path,
 // record or stack can reach the client through them.
-export const ALLOWED_ERROR = /^([A-Za-z0-9._-]+ is not joined in any room of project [A-Za-z0-9._-]+\. Nothing was sent\.|[A-Za-z0-9._-]+ (is joined|left or closed) in more than one project \([A-Za-z0-9 ,._-]+\); pass project to choose\. Nothing was sent\.|project [A-Za-z0-9._-]+ was not found\. Nothing was sent\.|join a room in [A-Za-z0-9._-]+ first, so a reply from [A-Za-z0-9._-]+ can reach you\. Nothing was sent\.|[A-Za-z0-9._-]+ handed off to [A-Za-z0-9._-]+ on [0-9-]+(; post to [A-Za-z0-9._-]+|, which closed itself with no successor)\. Nothing was sent\.|[A-Za-z0-9._-]+ closed itself on [0-9-]+ with no successor\. Nothing was sent\.|[A-Za-z0-9._-]+ (is reachable only in|left|closed in) shared room [A-Za-z0-9._-]+ of project [A-Za-z0-9._-]+, and the hub does not carry mail from another project yet; post from a session joined there\. Nothing was sent\.|[A-Za-z0-9._-]+ has never been in this project \([A-Za-z0-9._-]+\)\. It (is|left or closed) in [A-Za-z0-9 ,._-]+; rooms are per project\. Nothing was sent\.|[Ii]nvalid [A-Za-z0-9 .;:_-]+|Unsupported runtime|message_ids required|room case variant conflicts with [A-Za-z0-9._-]+|recipient is joined; it reads its own mail|message not (open for this recipient|pending for this session)|message must contain 1 to 200000 characters|title must contain 1 to 200 characters|idempotency key reused with different message|a broadcast must say whether it wakes anyone: set to for a peer who should act, urgent: true to wake everyone joined, or fyi: true for a note that may wait|name is owned by another session already joined or reserved|name is reserved for its previous owner|name collision with another owner|[A-Za-z0-9._-]+ belongs to another live session; join under another name|Use canonical name or explicitly rename this session|you post as [A-Za-z0-9._-]+ here; use from: [A-Za-z0-9._-]+ \(or join_room with a new name to rename\)|Register only your own native session|Native [A-Za-z0-9 .;:_-]+|join_room on this MCP connection first|Not joined to this room from this tab; call join_room first[A-Za-z0-9 .;:_-]*|session is not joined as this agent|agent alias [A-Za-z0-9 .;:_-]+|room (does not exist|already exists)|MCP connection is closed|unknown (tool|method)|unsafe (directory|file) ownership or permissions)$/
+export const ALLOWED_ERROR = /^([A-Za-z0-9._-]+ isn't in room [A-Za-z0-9._-]+; it's joined in [A-Za-z0-9 ,._-]+\. Post there\. Nothing was sent\.|[A-Za-z0-9._-]+ is on [A-Za-z0-9._-]+, and this machine is not connected to the agent-chat hub\. Nothing was sent\.|[A-Za-z0-9._-]+ is not joined in any room of project [A-Za-z0-9._-]+\. Nothing was sent\.|[A-Za-z0-9._-]+ (is joined|left or closed) in more than one project \([A-Za-z0-9 ,._-]+\); pass project to choose\. Nothing was sent\.|project [A-Za-z0-9._-]+ was not found\. Nothing was sent\.|join a room in [A-Za-z0-9._-]+ first, so a reply from [A-Za-z0-9._-]+ can reach you\. Nothing was sent\.|[A-Za-z0-9._-]+ handed off to [A-Za-z0-9._-]+ on [0-9-]+(; post to [A-Za-z0-9._-]+|, which closed itself with no successor)\. Nothing was sent\.|[A-Za-z0-9._-]+ closed itself on [0-9-]+ with no successor\. Nothing was sent\.|[A-Za-z0-9._-]+ (is reachable only in|left|closed in) shared room [A-Za-z0-9._-]+ of project [A-Za-z0-9._-]+, and the hub does not carry mail from another project yet; post from a session joined there\. Nothing was sent\.|[A-Za-z0-9._-]+ has never been in this project \([A-Za-z0-9._-]+\)\. It (is|left or closed) in [A-Za-z0-9 ,._-]+; rooms are per project\. Nothing was sent\.|[Ii]nvalid [A-Za-z0-9 .;:_-]+|Unsupported runtime|message_ids required|room case variant conflicts with [A-Za-z0-9._-]+|recipient is joined; it reads its own mail|message not (open for this recipient|pending for this session)|message must contain 1 to 200000 characters|title must contain 1 to 200 characters|idempotency key reused with different message|a broadcast must say whether it wakes anyone: set to for a peer who should act, urgent: true to wake everyone joined, or fyi: true for a note that may wait|name is owned by another session already joined or reserved|name is reserved for its previous owner|name collision with another owner|[A-Za-z0-9._-]+ belongs to another live session; join under another name|Use canonical name or explicitly rename this session|you post as [A-Za-z0-9._-]+ here; use from: [A-Za-z0-9._-]+ \(or join_room with a new name to rename\)|Register only your own native session|Native [A-Za-z0-9 .;:_-]+|join_room on this MCP connection first|Not joined to this room from this tab; call join_room first[A-Za-z0-9 .;:_-]*|session is not joined as this agent|agent alias [A-Za-z0-9 .;:_-]+|room (does not exist|already exists)|MCP connection is closed|unknown (tool|method)|unsafe (directory|file) ownership or permissions)$/
 export function transientError(error) {
   return ['CHAT_PRESENCE_UNAVAILABLE', 'CHAT_CLAUDE_LIFECYCLE_UNAVAILABLE'].includes(error?.code) ||
     error?.errcode === 5 || /database is locked/.test(error?.message ?? '')
