@@ -104,6 +104,11 @@ function validDirect(e) {
   if (typeof e.body?.plain !== 'string' || !e.body.plain.trim() || e.body.plain.length > 200_000) return false
   return e.fyi === undefined || typeof e.fyi === 'boolean'
 }
+// A request for the user's go, its answer or its end (grants.mjs). Every other device gets it; each
+// checks a go's signature itself, so the hub only carries it.
+const GO_KINDS = ['ask', 'close', 'grant', 'stop', 'typed']
+const validGo = e => !!e && typeof e === 'object' && typeof e.id === 'string' && /^[A-Za-z0-9-]{8,128}$/.test(e.id) && GO_KINDS.includes(e.go) &&
+  !!e.body && typeof e.body === 'object' && !Array.isArray(e.body) && JSON.stringify(e.body).length <= 64_000
 // A device's list of the names its sessions hold, in any room: alias, the project folder's name, joined.
 function validNames(list) {
   if (!Array.isArray(list) || list.length > 5000) return null
@@ -137,7 +142,7 @@ export function createHub({ dir = defaultHubDir(), now = Date.now, log = () => {
     else if (event.type === 'member') {
       const entry = rooms.get(roomKey(event.project, event.room))
       if (entry) event.released ? entry.members.delete(lower(event.alias)) : entry.members.set(lower(event.alias), event)
-    } else if (event.type === 'message' || event.type === 'direct') messageIds.set(event.envelope.id, event)
+    } else if (['message', 'direct', 'go'].includes(event.type)) messageIds.set(event.envelope.id, event)
   }
   try {
     for (const line of fs.readFileSync(files.events, 'utf8').split('\n')) if (line.trim()) index(JSON.parse(line))
@@ -165,7 +170,7 @@ export function createHub({ dir = defaultHubDir(), now = Date.now, log = () => {
   const follows = (device, project) => devices[device]?.projects?.includes(project) && !blocked(device, project)
   const refuse = (device, project) => { audit(`blocked ${device} ${project}`); return [403, { error: 'project blocked for this device on the hub' }] }
   const devicesView = () => Object.fromEntries(Object.entries(devices).filter(([, d]) => !d.revoked).map(([id, d]) => [id, { name: d.name, last_seen: lastSeen.get(id) ?? null, seen_ms_ago: lastSeen.has(id) ? now() - lastSeen.get(id) : null, names_v: names[id]?.v ?? 0 }]))
-  const pending = (device, cursor) => events.filter(event => event.seq > cursor && (event.type === 'direct' ? event.to_device === device : follows(device, event.project))).slice(0, DRAIN_BATCH)
+  const pending = (device, cursor) => events.filter(event => event.seq > cursor && (event.type === 'go' ? event.device !== device : event.type === 'direct' ? event.to_device === device : follows(device, event.project))).slice(0, DRAIN_BATCH)
   const takeToken = device => {
     const t = now(), bucket = buckets.get(device) ?? { tokens: 120, at: t }
     bucket.tokens = Math.min(120, bucket.tokens + (t - bucket.at) / 50); bucket.at = t
@@ -253,6 +258,17 @@ export function createHub({ dir = defaultHubDir(), now = Date.now, log = () => {
       return [200, { v: names[device].v }]
     },
     'GET /v1/names': () => [200, { names: Object.fromEntries(Object.entries(names).filter(([id]) => devices[id] && !devices[id].revoked).map(([id, entry]) => [id, { name: devices[id].name, ...entry }])), devices: devicesView() }],
+    'POST /v1/go': (device, body) => {
+      if (!Array.isArray(body?.messages) || body.messages.length > 100) return [400, { error: 'invalid messages' }]
+      const results = {}
+      for (const envelope of body.messages) {
+        if (!validGo(envelope)) { results[envelope?.id ?? '?'] = { error: 'invalid envelope' }; continue }
+        const earlier = messageIds.get(envelope.id)
+        if (earlier) { results[envelope.id] = earlier.device === device ? { stored: earlier.seq } : { error: 'message id taken' }; continue }
+        results[envelope.id] = { stored: record({ type: 'go', device, envelope: { id: envelope.id, go: envelope.go, body: envelope.body } }).seq }
+      }
+      return [200, { results, devices: devicesView() }]
+    },
     // A device sends only under a name it lists as joined, and only to a name the target device lists.
     'POST /v1/direct': (device, body) => {
       if (!Array.isArray(body?.messages) || body.messages.length > 100) return [400, { error: 'invalid messages' }]

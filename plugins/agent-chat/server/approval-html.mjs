@@ -1,0 +1,46 @@
+// The approval page's markup. Everything a session wrote goes in as text, never as markup.
+const css = `
+:root{color-scheme:light dark;--bg:#f6f6f4;--card:#fff;--text:#1b1c1e;--soft:#585c63;--line:#d4d5d2;--act:#1f5fbf;--on:#fff;--bad:#a8201a;--code:#efefec;font:16px/24px system-ui,sans-serif}
+@media(prefers-color-scheme:dark){:root{--bg:#131416;--card:#1d1f22;--text:#ececec;--soft:#a6abb3;--line:#3b3e44;--act:#8fb8ff;--on:#0d1b33;--bad:#ff9c94;--code:#292c31}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text)}main{max-width:640px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:24px;line-height:32px;margin:0 0 4px}h2{font-size:20px;line-height:24px;margin:0;overflow-wrap:anywhere}p{margin:0}
+.soft{color:var(--soft);font-size:14px;line-height:20px;overflow-wrap:anywhere}.bad{color:var(--bad)}#note{min-height:24px;margin:12px 0}
+section{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin:0 0 16px}
+ol{list-style:none;margin:0;padding:0}li{border-top:1px solid var(--line);padding:16px 0}section header{padding-bottom:16px}
+.what{white-space:pre-wrap;overflow-wrap:anywhere}pre{font:14px/20px ui-monospace,monospace;background:var(--code);border-radius:8px;padding:8px 12px;margin:8px 0 0;white-space:pre-wrap;overflow-wrap:anywhere}li .soft{margin-top:8px}
+button,input{font:inherit;width:100%;min-height:48px;border-radius:8px;border:1px solid var(--act);padding:8px 16px}
+button{background:transparent;color:var(--act);font-weight:600;cursor:pointer}button.main{background:var(--act);color:var(--on)}button:active{opacity:.8}
+input{background:var(--bg);color:var(--text);border-color:var(--soft);margin:4px 0 16px;text-transform:uppercase}
+@media(hover:hover){button:hover{text-decoration:underline}}:focus-visible{outline:3px solid var(--act);outline-offset:2px}
+label{display:block;margin-top:16px;font-weight:600}`
+const js = `
+const $=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e}
+const un=s=>Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0)),b64=x=>btoa(String.fromCharCode(...new Uint8Array(x))).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/,'')
+const list=document.getElementById('list'),note=document.getElementById('note');let state=null,drawn='',busy=false,offline=false
+const say=(text,bad)=>{note.textContent=text;note.className=bad?'bad':''}
+async function api(url,body){const r=await fetch(url,body===undefined?{}:{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});const j=await r.json().catch(()=>({}));if(!r.ok)throw Error(j.error||'That did not work. Try again.');return j}
+const fail=e=>say(e.name==='NotAllowedError'?'Not approved. The phone check was cancelled or timed out.':e.message,true)
+const time=ms=>{const m=ms/60000,n=m%1440===0?m/1440:m%60===0?m/60:m,u=m%1440===0?'day':m%60===0?'hour':'minute';return n+' '+u+(n===1?'':'s')}
+const clock=t=>new Date(t).toLocaleString([],{weekday:'short',hour:'2-digit',minute:'2-digit'})
+async function approve(asks){if(busy)return;busy=true;try{say('Waiting for your phone PIN.')
+const c=await api('/api/challenge',{items:asks.map(a=>({id:a.id,hash:a.hash}))})
+const p=await navigator.credentials.get({publicKey:{challenge:un(c.challenge),allowCredentials:state.keys.map(id=>({type:'public-key',id:un(id),transports:['internal']})),userVerification:'required',timeout:120000}}),r=p.response
+await api('/api/approve',{payload:c.payload,assertion:{id:b64(p.rawId),client:b64(r.clientDataJSON),auth:b64(r.authenticatorData),sig:b64(r.signature)}})
+say('Approved. '+asks[0].name+' has been told.')}catch(e){fail(e)}finally{busy=false;load()}}
+async function setUp(e){e.preventDefault();if(busy)return;const code=document.getElementById('code').value;if(code.replace(/[^a-z0-9]/gi,'').length!==8)return say('Type the 8 characters the computer shows.',true)
+busy=true;try{const c=await api('/api/enroll-challenge',{})
+const p=await navigator.credentials.create({publicKey:{challenge:un(c.challenge),rp:{name:'Agent approvals'},user:{id:crypto.getRandomValues(new Uint8Array(16)),name:'approvals on '+state.machine,displayName:'Approvals on '+state.machine},pubKeyCredParams:[{type:'public-key',alg:-7},{type:'public-key',alg:-257}],authenticatorSelection:{authenticatorAttachment:'platform',residentKey:'discouraged',userVerification:'required'},timeout:120000}}),r=p.response
+await api('/api/enroll',{code,name:'phone',id:b64(p.rawId),client:b64(r.clientDataJSON),auth:b64(r.getAuthenticatorData()),key:b64(r.getPublicKey())})
+say('This phone is set up.')}catch(e){fail(e)}finally{busy=false;load()}}
+function item(a){const li=$('li');if(a.kind==='standing'){li.append($('p','what','Standing go for '+time(a.ms)+': '+a.scope.join(', ')))}else{li.append($('p','what',a.action));for(const c of a.commands)li.append($('pre','',c));if(a.cwd)li.append($('p','soft','In '+a.cwd))}li.append($('p','soft',a.until?'Running until '+clock(a.until)+'. To end it, type: stop '+a.name:'Asked '+clock(a.created)));return li}
+function draw(){const text=JSON.stringify([state.setup,state.typed,state.asks]);if(text===drawn)return;drawn=text;list.replaceChildren()
+if(state.setup){const s=$('section'),f=$('form'),l=$('label','','Set-up code'),i=$('input'),b=$('button','main','Set up this phone');l.htmlFor=i.id='code';i.autocomplete='off';i.maxLength=9;f.append($('h2','','Set up this phone'),l,i,b);f.onsubmit=setUp;s.append(f);list.append(s);return}
+const groups=new Map();for(const a of state.asks){const k=JSON.stringify([a.device,a.project,a.name,a.session]);groups.has(k)?groups.get(k).push(a):groups.set(k,[a])}
+const typed=g=>state.typed&&g[0].name.toLowerCase()===state.typed.toLowerCase(),waits=g=>g.some(a=>a.status==='waiting')
+const sorted=[...groups.values()].sort((a,b)=>(typed(b)&&waits(b))-(typed(a)&&waits(a))||waits(b)-waits(a))
+if(!sorted.length)list.append($('p','soft','Nothing is waiting for you. Requests show up here when a session asks.'))
+sorted.forEach((g,n)=>{const s=$('section'),h=$('header'),o=$('ol'),open=g.filter(a=>a.status==='waiting');h.append($('h2','',g[0].name),$('p','soft',g[0].project+' on '+g[0].device_name));o.append(...g.map(item));s.append(h,o)
+if(open.length){const b=$('button',n?'':'main',open.length===1?'Approve':'Approve all '+open.length);b.type='button';b.setAttribute('aria-label',b.textContent+' for '+g[0].name);b.onclick=()=>approve(open);s.append(b)}list.append(s)})}
+async function load(){if(busy)return;try{const s=await api('/api/state');if(busy)return;state=s;document.getElementById('where').textContent='Served by '+s.machine;if(offline){offline=false;say('')}draw()}catch(e){offline=true;say('Can\\u2019t reach the computer. Trying again.',true)}}
+load();setInterval(()=>{if(!document.hidden)load()},5000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)load()})`
+export const pageHtml = nonce => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agent approvals</title><style nonce="${nonce}">${css}</style></head><body><main><h1>Agent approvals</h1><p class="soft" id="where">Loading</p><p id="note" role="status"></p><div id="list"></div></main><script nonce="${nonce}">${js}</script></body></html>`

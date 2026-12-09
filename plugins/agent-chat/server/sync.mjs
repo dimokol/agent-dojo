@@ -20,6 +20,7 @@ import { ensureDirectory, readJson, atomicJson } from './store-files.mjs'
 import { gitCommand } from './project-scope.mjs'
 import { rotateAppend } from './hub.mjs'
 import { createStore } from './store.mjs'
+import { grantsFor, applyTyped } from './grants-local.mjs'
 import { projects as localProjects } from './other-projects.mjs'
 
 export const LEASE_MS = 90_000
@@ -109,12 +110,16 @@ export function createSync({ stateRoot, chatRoot, now = Date.now, retryMs = 30_0
   }
   // Direct mail (kind: 'direct') and shared-room posts share the outbox and its retry rules.
   const sendBatch = async batch => {
-    const direct = batch.filter(([, e]) => e.kind === 'direct'), shared = batch.filter(([, e]) => e.kind !== 'direct')
+    const direct = batch.filter(([, e]) => e.kind === 'direct'), go = batch.filter(([, e]) => e.kind === 'go'), shared = batch.filter(([, e]) => e.kind !== 'direct' && e.kind !== 'go')
     const answers = []
     if (shared.length) answers.push(await request('POST', '/v1/messages', { messages: shared.map(([, e]) => e) }))
     if (direct.length) {
       try { answers.push(await request('POST', '/v1/direct', { messages: direct.map(([, { kind, ...e }]) => e) })) }
       catch (error) { if (error.status !== 404) throw error; answers.push({ results: Object.fromEntries(direct.map(([, e]) => [e.id, { error: 'the hub is older than this device and carries no direct mail' }])) }) }
+    }
+    if (go.length) {
+      try { answers.push(await request('POST', '/v1/go', { messages: go.map(([, { kind, ...e }]) => e) })) }
+      catch (error) { if (error.status !== 404) throw error; answers.push({ results: Object.fromEntries(go.map(([, e]) => [e.id, { error: 'the hub is older than this device and carries no requests for a go' }])) }) }
     }
     return { results: Object.assign({}, ...answers.map(a => a.results)), devices: answers.at(-1)?.devices }
   }
@@ -250,6 +255,8 @@ export function createSync({ stateRoot, chatRoot, now = Date.now, retryMs = 30_0
       const answer = await request('GET', '/v1/names')
       directory = Object.fromEntries(Object.entries(answer.names ?? {}).filter(([id]) => id !== device.id))
       directoryLoaded = true
+      // For the prompt hook, which runs outside this process: is a typed name one of theirs?
+      atomicJson(path.join(dir, 'names.json'), [...new Set(Object.values(directory).flatMap(entry => (entry.names ?? []).map(row => row.alias)))])
     } catch (error) { if (error.unreachable || error.name === 'AbortError') throw error; oldHub(error) }
   }
   // Direct mail for this device goes into the room where the name is, joined rooms first.
@@ -274,6 +281,13 @@ export function createSync({ stateRoot, chatRoot, now = Date.now, retryMs = 30_0
     }
   }
 
+  const receiveGo = ({ device: from, envelope }) => {
+    if (from === device.id || !envelope) return
+    const grants = grantsFor({ stateRoot, chatRoot })
+    if (envelope.go === 'typed') applyTyped({ grants, stateRoot, chatRoot, body: envelope.body })
+    else grants.receive({ device: from, device_name: devices[from]?.name ?? from, go: envelope.go, body: envelope.body })
+  }
+
   const reserve = async (project, room, member) => {
     const answer = await request('POST', '/v1/members', { project, room, ...member })
     if (answer.event) apply([answer.event])
@@ -286,9 +300,10 @@ export function createSync({ stateRoot, chatRoot, now = Date.now, retryMs = 30_0
     let complete = true
     for (const event of events ?? []) {
       const store = storeFor(event.project)
-      if (!store && event.type !== 'direct') continue
+      if (!store && event.type !== 'direct' && event.type !== 'go') continue
       try {
-        if (event.type === 'direct') {
+        if (event.type === 'go') receiveGo(event)
+        else if (event.type === 'direct') {
           if (event.to_device === device.id) deliverDirect(event)
         } else if (event.type === 'room') {
           if (store.adoptSharedRoom({ room: event.room, title: event.title, project: event.project }) === 'conflict') audit(`room ${event.room}: a local room of that name isn't shared; skipped`)
@@ -301,7 +316,7 @@ export function createSync({ stateRoot, chatRoot, now = Date.now, retryMs = 30_0
         }
       } catch (error) {
         audit(`event ${event.seq} (${event.type} ${event.room ?? event.envelope?.to}) not applied: ${String(error.message).slice(0, 200)}`)
-        if ((event.type === 'message' || event.type === 'direct') && error.code !== 'CHAT_REMOTE_INVALID') { complete = false; break }
+        if ((event.type === 'message' || event.type === 'direct' || (event.type === 'go' && error.errcode === 5)) && error.code !== 'CHAT_REMOTE_INVALID') { complete = false; break }
       }
     }
     return complete
