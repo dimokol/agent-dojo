@@ -270,3 +270,42 @@ test('a tab open before its machine was paired picks the pairing up on its next 
   pcEngine.start(); await pcEngine.addProject(pc.store.projectRoot, pc.store)
   await until(() => pc.store.sharedRoom('late'), 'room reached the pc')
 })
+
+test('a blocked device never sees, joins or makes rooms under a blocked prefix; others are untouched', async t => {
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agent-chat-hub-')))
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }))
+  const hubDir = path.join(base, 'hub')
+  const { running, port } = await startHub(hubDir)
+  t.after(() => running.close())
+  const a = path.join(base, 'a'), b = path.join(base, 'b')
+  fs.mkdirSync(a, { mode: 0o700 }); fs.mkdirSync(b, { mode: 0o700 })
+  await pair(a, createInvite(hubDir, { address: `127.0.0.1:${port}` }), { name: 'owner' })
+  await pair(b, createInvite(hubDir, { address: `127.0.0.1:${port}` }), { name: 'laptop' })
+  const owner = loadDevice(a), laptop = loadDevice(b)
+  const cli = (...args) => execFileSync(process.execPath, [path.join(import.meta.dirname, 'hub.mjs'), ...args, '--dir', hubDir], { encoding: 'utf8' })
+  assert.match(cli('block', laptop.id, 'github.com/Flarmio/'), /blocked: github\.com\/flarmio$/m)
+  assert.match(cli('devices'), /laptop .*blocked: github\.com\/flarmio/)
+
+  const secret = 'github.com/flarmio/ridebly', open = 'github.com/flarmio-other/app'
+  await deviceRequest(owner, 'POST', '/v1/rooms', { project: secret, room: 'ops', title: 'ops' })
+  await deviceRequest(owner, 'POST', '/v1/rooms', { project: open, room: 'ops', title: 'ops' })
+  await assert.rejects(deviceRequest(laptop, 'POST', '/v1/projects', { project: secret }), /blocked/)
+  await assert.rejects(deviceRequest(laptop, 'POST', '/v1/rooms', { project: 'github.com/flarmio/new', room: 'x', title: 'x' }), /blocked/)
+  await assert.rejects(deviceRequest(laptop, 'POST', '/v1/members', { project: secret, room: 'ops', alias: 'sneak', joined: true }), /blocked/)
+  const allowed = await deviceRequest(laptop, 'POST', '/v1/projects', { project: open })
+  assert.equal(allowed.events.length, 1, 'a prefix never matches a longer owner name')
+
+  // A project followed before the block stops draining once the block lands.
+  cli('unblock', laptop.id, 'github.com/flarmio')
+  await deviceRequest(laptop, 'POST', '/v1/projects', { project: secret })
+  await deviceRequest(laptop, 'POST', '/v1/members', { project: secret, room: 'ops', alias: 'early', joined: true })
+  cli('block', laptop.id, 'github.com/flarmio')
+  await new Promise(resolve => setTimeout(resolve, 20))
+  const drained = await deviceRequest(laptop, 'GET', '/v1/drain?cursor=0&wait=0')
+  assert.deepEqual([...new Set(drained.events.map(e => e.project))], [open])
+  // An alias held from before the block can't post there any more.
+  const envelope = { id: 'blocked-post-1', project: secret, room: 'ops', from: 'early', to: 'all', ts: new Date().toISOString(), body: { plain: 'hi' } }
+  const posted = await deviceRequest(laptop, 'POST', '/v1/messages', { messages: [envelope] })
+  assert.match(posted.results['blocked-post-1'].error, /blocked/)
+  assert.match(fs.readFileSync(path.join(hubDir, 'audit.log'), 'utf8'), /blocked d-\w+ github\.com\/flarmio\/new/)
+})

@@ -50,10 +50,12 @@ test('review3 1: renaming onto a closed name that has a row in another room keep
   const old = f.native(f.claude(L1, f.profile(1)), CONV)
   await old.call('join_room', { room: 'r2', agent: 'Beta' })
   old.close()
+  // Sent before alpha joins anywhere: mail to a name joined only in another room is refused
+  // (wrong-room.test.mjs), so the waiting row is made while alpha is joined nowhere.
+  const posted = await peer.call('post', { room: 'r2', from: 'Peer', to: 'alpha', message: 'to-alpha-in-r2' })
+  assert.equal(posted.delivery[0].state, 'held')
   const tab = f.native(f.claude(L2, f.profile(2)), CONV2)
   await tab.call('join_room', { room: 'r1', agent: 'alpha' })
-  const posted = await peer.call('post', { room: 'r2', from: 'Peer', to: 'alpha', message: 'to-alpha-in-r2' })
-  assert.equal(posted.delivery[0].reason, 'not_in_room')
   await peer.call('post', { room: 'r2', from: 'Peer', fyi: true, message: 'unrelated broadcast' })
   const joined = await tab.call('join_room', { room: 'r2', agent: 'Beta' })
   assert.equal(joined.agent, 'Beta')

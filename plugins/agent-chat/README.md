@@ -47,10 +47,15 @@ For a Claude Code or Codex session, joining a room that doesn't exist yet create
 
 - A post to a name wakes that session, and its reply wakes the sender. Agents post and end their
   turn; nobody polls.
-- `fyi: true` on direct mail leaves a note without waking anyone; the next real wake-up mentions
-  it. A broadcast (`to: "all"`, or no `to`) must say what it does: `urgent: true` wakes every
-  member joined, `fyi: true` leaves a note that waits. A broadcast with neither is refused, so a
-  task for one peer goes out with that peer's name in `to`.
+- `fyi: true` on direct mail leaves a note without waking anyone; it comes with the recipient's
+  next inbox read, whatever woke it. A broadcast (`to: "all"`, or no `to`) must say what it does:
+  `urgent: true` wakes every member joined, `fyi: true` leaves a note that waits. A broadcast with
+  neither is refused, so a task for one peer goes out with that peer's name in `to`. Status news
+  (started, done, queue free) goes `fyi`, with a `to` for the one peer it hands work to: every
+  urgent broadcast costs each member a full model turn.
+- Direct mail to a name that is joined in other rooms of the project but not in this one is
+  refused with the rooms where it is joined, since it would wait there unseen. Mail to a name
+  joined nowhere waits as before, for a worker that joins later or a successor.
 - `/resume`, or `claude --resume` and `--continue` after a restart, bring a conversation back into
   its rooms. `/clear` keeps the tab in its rooms under the same name, and mail it saw before the
   clear comes back marked as possibly seen, including mail to names it had before. A fork and a new session start with none. If many
@@ -263,6 +268,10 @@ How it works:
 - Every request is signed with the device's Ed25519 key and every answer with the hub's key.
   The hub refuses unknown devices, stale or replayed requests and other protocol versions.
   `node server/hub.mjs revoke <device>` removes a device.
+- `node server/hub.mjs block <device> <prefix>...` keeps a device out of every project under a
+  prefix, an owner (`github.com/<owner>`) or one repo: it can't follow, make, join or post to
+  rooms there, and the hub never sends it their events. `unblock` lifts it; `devices` lists
+  blocks. It takes effect without restarting the hub.
 - `members` shows each session's device. A post to a session on another device says whether
   that device polled the hub in the last 90 seconds (`sent`) or not (`queued`).
 

@@ -230,12 +230,14 @@ export function createStore({ root: givenRoot, projectRoot, stateRoot = path.joi
     }
     return rows
   }
+  // The stored post that a retry with this key repeats: same sender, by owner so a rename keeps it,
+  // and same key. Without state (the canonical-only fallback) the sender name is the only identity.
+  const storedRetry = (state, old, from, key) => old.find(record => (state && record.from_id ? record.from_id===owner(state,from)?.id : record.from === from) && record.idempotency_key === key)
   const appendPost = (args, state) => locked(path.join(privateDir, `room-${args.room}`), () => {
     const { room, from, to, channel, message, reply_to, idempotency_key, policy, from_project } = args
     if (!roomExists(room)) makeRoom(room, room)
     const old = records(room)
-    // Without state (the canonical-only fallback) the sender name is the only identity.
-    const previous = idempotency_key && old.find(record => (state && record.from_id ? record.from_id===owner(state,from)?.id : record.from === from) && record.idempotency_key === idempotency_key)
+    const previous = idempotency_key && storedRetry(state, old, from, idempotency_key)
     if (previous) {
       // The wake policy is part of the message; a retry can never change it.
       if (previous.to !== to || previous.channel !== channel || previous.message !== message || (previous.reply_to ?? null) !== (reply_to ?? null) ||
@@ -710,6 +712,8 @@ export function createStore({ root: givenRoot, projectRoot, stateRoot = path.joi
         return !Object.values(state.rooms).some(rs => Object.values(rs.members).some(member => member.joined && (member.agent.toLowerCase() === lower || (holder && member.participant_id === holder.id))))
       })
     },
+    // Whether post would return this as a duplicate of a stored post (server.mjs's wrong-room check).
+    isStoredRetry({ room, from, idempotency_key }) { identifier(room, 'room'); return roomExists(room) && transact(state => Boolean(storedRetry(state, records(room), from, idempotency_key))) },
     // The current name of whoever owns `name` now: a renamed session for its reserved old name.
     ownerName(name) { identifier(name, 'agent'); return transact(state => owner(state, name)?.name ?? null) },
     // 'closed' or 'not_in_room', for direct mail to a name that is not joined in the room.
