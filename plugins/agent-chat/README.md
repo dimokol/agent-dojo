@@ -268,6 +268,10 @@ How it works:
 - Every request is signed with the device's Ed25519 key and every answer with the hub's key.
   The hub refuses unknown devices, stale or replayed requests and other protocol versions.
   `node server/hub.mjs revoke <device>` removes a device.
+- `node server/hub.mjs block <device> <prefix>...` keeps a device out of every project under a
+  prefix, an owner (`github.com/<owner>`) or one repo: it can't follow, make, join or post to
+  rooms there, and the hub never sends it their events. `unblock` lifts it; `devices` lists
+  blocks. It takes effect without restarting the hub.
 - `members` shows each session's device. A post to a session on another device says whether
   that device polled the hub in the last 90 seconds (`sent`) or not (`queued`).
 
