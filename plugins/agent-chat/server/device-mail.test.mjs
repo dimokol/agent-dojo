@@ -512,3 +512,20 @@ test('a hub restart gets every device to send its names again', { timeout: 30_00
   await hub.running.ready
   await until(() => rows().some(row => row.origin === 'github.com/dimokol/desk'), 'names sent again')
 })
+
+test('a name closed in another project here and held on the other device: joined there wins, closed there does not', { timeout: 30_000 }, async t => {
+  const { devices: { mac, pc } } = await world(t)
+  await join(mac.desk, 'Lead', 'lounge')
+  await join(mac.tools, 'Lane', 'dev'); await mac.tools.service.call('leave_room', { room: 'dev', agent: 'Lane' })
+  const there = pc.addProject('tools')
+  await join(there, 'Lane', 'work')
+  await until(() => mac.sync.directory('Lane').some(row => row.joined), 'Lane in the directory')
+  const post = project => mac.desk.service.call('post', { room: 'lounge', from: 'Lead', to: 'Lane', ...(project ? { project } : {}), message: 'fixture' })
+  for (const project of [undefined, 'tools']) assert.equal((await post(project)).device, 'pc')
+  await there.service.call('leave_room', { room: 'work', agent: 'Lane' })
+  await until(() => mac.sync.directory('Lane').some(row => !row.joined), 'Lane closed on the pc')
+  for (const project of [undefined, 'tools']) {
+    const sent = await post(project)
+    assert.equal(sent.device, undefined); assert.equal(sent.room, 'dev'); assert.equal(sent.delivery[0].state, 'held')
+  }
+})

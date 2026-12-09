@@ -7,7 +7,7 @@ import { identifier, slug, roomFromTitle, checkRoomFolder, canonicalRoot, projec
 import { createLogReader } from './canonical-log.mjs'
 import { distribution } from './distribution.mjs'
 import { syncNotices, syncNameCache } from './notices.mjs'
-import { members as memberRows, unreadReport as unreadRows, sentReport, absentReason, receiptView } from './chat-queries.mjs'
+import { members as memberRows, unreadReport as unreadRows, sentReport, absentReason, lastRooms, receiptView } from './chat-queries.mjs'
 
 import { validState, stateDamage } from './store-schema.mjs'
 import { participantId, initializeParticipants, nameOwner, registerParticipant, renameParticipant, adoptClosedName, adoptClosedNameAsRename, reclaimRetired, settleParked, takeBackName, carryOverClear, adoptUnresolved, completed } from './participant-identity.mjs'
@@ -720,6 +720,11 @@ export function createStore({ root: givenRoot, projectRoot, stateRoot = path.joi
     absentReason({ room, name }) {
       identifier(room, 'room'); identifier(name, 'agent')
       return transact(state => absentReason(state, state.rooms[room], owner(state, name)?.id))
+    },
+    // Where mail for a name joined nowhere here waits (server.mjs's cross-project mail).
+    lastRooms(name) {
+      identifier(name, 'agent')
+      return transact(state => { const id = owner(state, name)?.id; return id ? lastRooms(state, id, records) : [] })
     },
     deliveryStatus({ room, agent } = {}) {
       if (room) identifier(room, 'room'); if (agent) identifier(agent, 'agent')
