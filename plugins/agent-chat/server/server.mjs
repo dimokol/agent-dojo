@@ -296,6 +296,24 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
         replyProject = origin.from_project
       }
     }
+    // A plain answer (no reply_to) in a shared room to a name that only wrote here from another project
+    // (local_only mail, for this device) goes back there too: in the room it would go to the hub and
+    // reach the other device, or a namesake there (2026-12-10 review of the local shared-room fix).
+    if (!args.reply_to) {
+      try {
+        if (store.sharedRoom(args.room)) {
+          const lower = to.toLowerCase()
+          const member = store.memberships().some(row => row.room === args.room && row.agent.toLowerCase() === lower) ||
+            store.remoteMembers(args.room).some(row => String(row.alias).toLowerCase() === lower)
+          const origin = member ? null : store.history({ room: args.room, limit: 10000 }).findLast(row => row.local_only && row.from_project && String(row.from).toLowerCase() === lower)
+          if (origin) {
+            const rows = joinedElsewhere(to).filter(row => row.project === origin.from_project)
+            if (rows.length) return { project: origin.from_project, room: pickRoom(rows, args.room) }
+            replyProject = origin.from_project
+          }
+        }
+      } catch {}
+    }
     // A post in a shared room stays there: a name not known yet may be a session on another device
     // that joins later. Only project, or a reply to mail that came from elsewhere, crosses.
     try { if (store.sharedRoom(args.room) && !(replyProject && leftIn(to, [replyProject]).length)) return null } catch { return null }

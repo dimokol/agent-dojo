@@ -566,6 +566,11 @@ test('cross-project mail to a session on this device joined only in a shared roo
   assert.equal(reply.project, 'tools'); assert.equal(reply.room, 'dev')
   const back = await mac.tools.service.call('inbox', { room: 'dev', agent: 'Guard' })
   assert.deepEqual(back.map(row => [row.from, row.from_project, row.message, row.reply_to]), [['DeskLane', 'desk', 'fixture reply', inbox[0].message_id]])
+  // A plain answer without reply_to goes back as well, and never to the hub.
+  const plain = await mac.desk.service.call('post', { room: 'pc-desk', from: 'DeskLane', to: 'Guard', message: 'fixture plain reply' })
+  assert.equal(plain.project, 'tools'); assert.equal(plain.room, 'dev')
+  assert.ok(!outbox(mac).includes(`${plain.message_id}.json`), 'the plain reply is not queued for the hub')
+  assert.ok((await mac.tools.service.call('inbox', { room: 'dev', agent: 'Guard' })).some(row => row.message === 'fixture plain reply' && row.from_project === 'desk'), 'the plain reply reached Guard')
 
   // Should NOT: an ordinary post in the shared room still syncs, and the mail above never reached the pc.
   await mac.desk.service.call('post', { room: 'pc-desk', from: 'DeskLane', to: 'PCDesk', message: 'fixture ordinary' })
@@ -576,4 +581,9 @@ test('cross-project mail to a session on this device joined only in a shared roo
   const direct = await mac.tools.service.call('post', { room: 'dev', from: 'Guard', to: 'PCDesk', project: 'desk', message: 'fixture direct' })
   assert.match(direct.route_note, /PCDesk is on pc \(project desk\); this went there through the hub/)
   await until(() => pc.desk.store.history({ room: 'pc-desk' }).some(row => row.message === 'fixture direct' && row.from_device === 'mac'), 'direct mail on the pc')
+  // Should NOT: once a Guard is in the shared room (here on the pc), a plain post to Guard stays in it.
+  await join(pc.desk, 'Guard', 'pc-desk')
+  await until(() => mac.desk.store.remoteMembers('pc-desk').some(row => row.alias === 'Guard' && row.joined), 'Guard on the pc in pc-desk')
+  const stays = await mac.desk.service.call('post', { room: 'pc-desk', from: 'DeskLane', to: 'Guard', message: 'fixture for the room' })
+  assert.equal(stays.project, undefined); assert.equal(stays.room, 'pc-desk')
 })
