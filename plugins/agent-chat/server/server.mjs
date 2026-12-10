@@ -296,6 +296,24 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
         replyProject = origin.from_project
       }
     }
+    // A plain answer (no reply_to) in a shared room to a name that only wrote here from another project
+    // (local_only mail, for this device) goes back there too: in the room it would go to the hub and
+    // reach the other device, or a namesake there (2026-12-10 review of the local shared-room fix).
+    if (!args.reply_to) {
+      try {
+        if (store.sharedRoom(args.room)) {
+          const lower = to.toLowerCase()
+          const member = store.memberships().some(row => row.room === args.room && row.agent.toLowerCase() === lower) ||
+            store.remoteMembers(args.room).some(row => String(row.alias).toLowerCase() === lower)
+          const origin = member ? null : store.history({ room: args.room, limit: 10000 }).findLast(row => row.local_only && row.from_project && String(row.from).toLowerCase() === lower)
+          if (origin) {
+            const rows = joinedElsewhere(to).filter(row => row.project === origin.from_project)
+            if (rows.length) return { project: origin.from_project, room: pickRoom(rows, args.room) }
+            replyProject = origin.from_project
+          }
+        }
+      } catch {}
+    }
     // A post in a shared room stays there: a name not known yet may be a session on another device
     // that joins later. Only project, or a reply to mail that came from elsewhere, crosses.
     try { if (store.sharedRoom(args.room) && !(replyProject && leftIn(to, [replyProject]).length)) return null } catch { return null }
@@ -347,15 +365,18 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
     const other = otherProject(route.project)
     // The hub takes a shared room's post only from a name held there, so mail from another project
     // would wait in the outbox for good (2026-12-04, a post to PCDesk). A room on this machine where
-    // the name is joined is used instead; with none, the post is refused until the hub can carry it.
+    // the name is joined is used instead. Joined on this machine only in shared rooms (2026-12-10, a
+    // post to DeviceMailFix in pc-desk), the mail is filed in one for the session here alone: the
+    // store marks it local_only and never queues it for the hub. Held only on another device, it
+    // goes there directly; with neither, the post is refused until the hub can carry it.
     const shared = room => { try { return Boolean(other.store.sharedRoom(room)) } catch { return true } }
     if (shared(route.room)) {
-      const local = other.store.memberships().filter(row => row.joined && row.agent.toLowerCase() === args.to.toLowerCase() && !shared(row.room)).map(row => ({ room: row.room }))
-      // With none, the name may be held on another device: mail goes there directly.
-      const direct = local.length ? null : directRoute(args.to, { project: route.project, from: args.from, closed: args.project !== undefined })
+      const here = other.store.memberships().filter(row => row.joined && row.agent.toLowerCase() === args.to.toLowerCase()).map(row => ({ room: row.room }))
+      const local = here.filter(row => !shared(row.room))
+      const direct = here.length ? null : directRoute(args.to, { project: route.project, from: args.from, closed: args.project !== undefined })
       if (direct) return directPost(args, direct)
-      if (!local.length) throw new Error(`${args.to} is reachable only in shared room ${route.room} of project ${route.project}, and the hub does not carry mail from another project yet; post from a session joined there. Nothing was sent.`)
-      route = { ...route, room: pickRoom(local, args.room) }
+      if (!here.length) throw new Error(`${args.to} is reachable only in shared room ${route.room} of project ${route.project}, and the hub does not carry mail from another project yet; post from a session joined there. Nothing was sent.`)
+      route = { ...route, room: local.length ? pickRoom(local, args.room) : pickRoom(here, route.room) }
     }
     const { room, from: _f, project: _p, sessionId: _s, participantId: _i, ...rest } = args
     const result = other.store.post({ ...rest, room: route.room, from, from_project: store.project })

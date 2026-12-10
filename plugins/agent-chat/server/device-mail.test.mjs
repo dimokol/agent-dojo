@@ -232,6 +232,7 @@ for (const [there, here] of [['pc', 'mac'], ['mac', 'pc']]) test(`mail from the 
   await until(() => b.desk.store.history({ room: 'work' }).filter(row => row.to === 'Lane').length === 2, 'mail filed again')
 })
 
+// Since 2026-12-10 the session here in the shared room gets it, filed for this device only.
 test('project given: a name reachable there only in a shared room never sends to its namesake in another project', { timeout: 30_000 }, async t => {
   const { devices: { mac, pc } } = await world(t)
   await mac.desk.service.call('create_room', { room: 'bridge', title: 'Bridge', shared: true })
@@ -240,9 +241,11 @@ test('project given: a name reachable there only in a shared room never sends to
   const other = pc.addProject('garden')
   await join(other, 'Twin', 'shed')
   await until(() => mac.sync.directory('Twin').some(row => row.project === 'garden' && row.joined), 'the namesake in the directory')
-  const refused = 'Twin is reachable only in shared room bridge of project desk, and the hub does not carry mail from another project yet; post from a session joined there. Nothing was sent.'
-  await refusedWith(mac.tools.service.call('post', { room: 'dev', from: 'Sender', to: 'Twin', project: 'desk', message: 'fixture' }), refused)
+  const sent = await mac.tools.service.call('post', { room: 'dev', from: 'Sender', to: 'Twin', project: 'desk', message: 'fixture' })
+  assert.equal(sent.project, 'desk'); assert.equal(sent.room, 'bridge'); assert.equal(sent.device, undefined)
   assert.equal(outbox(mac).length, 0)
+  assert.ok(mac.desk.store.history({ room: 'bridge' }).find(row => row.id === sent.message_id).local_only)
+  assert.ok(!other.store.history({ room: 'shed' }).length)
 })
 
 test('a post in a shared room to a name not known there yet is held in that room; project or reply_to still crosses', { timeout: 30_000 }, async t => {
@@ -528,4 +531,59 @@ test('a name closed in another project here and held on the other device: joined
     const sent = await post(project)
     assert.equal(sent.device, undefined); assert.equal(sent.room, 'dev'); assert.equal(sent.delivery[0].state, 'held')
   }
+})
+
+// 2026-12-09/10: a Mac session in one project posted to a session on the same Mac whose only room
+// was the shared room pc-desk of another project, and was refused as if that session were on the
+// PC. It is filed in the shared room for the session here alone, and never goes to the hub, which
+// would refuse a sender holding no name there and leave the post in the outbox for good.
+test('cross-project mail to a session on this device joined only in a shared room is delivered here and never synced', { timeout: 30_000 }, async t => {
+  const { devices: { mac, pc } } = await world(t)
+  await pc.desk.service.call('create_room', { room: 'pc-desk', title: 'PC desk', shared: true })
+  await until(() => mac.desk.store.listRooms().some(row => row.room === 'pc-desk'), 'pc-desk on the mac')
+  await join(mac.desk, 'DeskLane', 'pc-desk')
+  await join(pc.desk, 'PCDesk', 'pc-desk')
+  await join(mac.tools, 'Guard', 'dev')
+  await until(() => mac.sync.directory('PCDesk').some(row => row.joined) && pc.sync.directory('DeskLane').some(row => row.joined), 'both names in the directories')
+
+  const ids = []
+  for (const [message, project] of [['fixture one', undefined], ['fixture two', 'desk']]) {
+    const sent = await mac.tools.service.call('post', { room: 'dev', from: 'Guard', to: 'DeskLane', message, ...(project ? { project } : {}) })
+    assert.equal(sent.project, 'desk'); assert.equal(sent.room, 'pc-desk')
+    assert.equal(sent.route_note, 'DeskLane is not in tools; this went to room pc-desk under project desk, where DeskLane is joined. A reply comes back to you here.')
+    const row = sent.delivery.find(entry => entry.agent === 'DeskLane')
+    // The second one finds DeskLane already rung and not read yet: held as normal mail, no error.
+    assert.ok(row && (ids.length ? row.reason === 'not_read_since_last_ring' : row.state !== 'held'), JSON.stringify(sent.delivery))
+    assert.ok(!outbox(mac).includes(`${sent.message_id}.json`), 'not queued for the hub')
+    ids.push(sent.message_id)
+  }
+  await until(() => mac.transport.some(frame => frame.agent === 'DeskLane' && frame.texts.includes('fixture one')), 'DeskLane woken')
+  const inbox = await mac.desk.service.call('inbox', { room: 'pc-desk', agent: 'DeskLane' })
+  assert.deepEqual(inbox.map(row => [row.from, row.from_project, row.message]), [['Guard', 'tools', 'fixture one'], ['Guard', 'tools', 'fixture two']])
+
+  // The reply goes back to the sender's project.
+  const reply = await mac.desk.service.call('post', { room: 'pc-desk', from: 'DeskLane', to: 'Guard', reply_to: inbox[0].message_id, message: 'fixture reply' })
+  assert.equal(reply.project, 'tools'); assert.equal(reply.room, 'dev')
+  const back = await mac.tools.service.call('inbox', { room: 'dev', agent: 'Guard' })
+  assert.deepEqual(back.map(row => [row.from, row.from_project, row.message, row.reply_to]), [['DeskLane', 'desk', 'fixture reply', inbox[0].message_id]])
+  // A plain answer without reply_to goes back as well, and never to the hub.
+  const plain = await mac.desk.service.call('post', { room: 'pc-desk', from: 'DeskLane', to: 'Guard', message: 'fixture plain reply' })
+  assert.equal(plain.project, 'tools'); assert.equal(plain.room, 'dev')
+  assert.ok(!outbox(mac).includes(`${plain.message_id}.json`), 'the plain reply is not queued for the hub')
+  assert.ok((await mac.tools.service.call('inbox', { room: 'dev', agent: 'Guard' })).some(row => row.message === 'fixture plain reply' && row.from_project === 'desk'), 'the plain reply reached Guard')
+
+  // Should NOT: an ordinary post in the shared room still syncs, and the mail above never reached the pc.
+  await mac.desk.service.call('post', { room: 'pc-desk', from: 'DeskLane', to: 'PCDesk', message: 'fixture ordinary' })
+  await until(() => pc.desk.store.history({ room: 'pc-desk' }).some(row => row.message === 'fixture ordinary'), 'the ordinary post on the pc')
+  await until(() => !outbox(mac).length, 'mac outbox emptied')
+  assert.ok(!pc.desk.store.history({ room: 'pc-desk' }).some(row => ids.includes(row.id)), 'cross-project mail stayed on the mac')
+  // Should NOT: a name held only on the pc, in the same shared room, still goes by direct mail.
+  const direct = await mac.tools.service.call('post', { room: 'dev', from: 'Guard', to: 'PCDesk', project: 'desk', message: 'fixture direct' })
+  assert.match(direct.route_note, /PCDesk is on pc \(project desk\); this went there through the hub/)
+  await until(() => pc.desk.store.history({ room: 'pc-desk' }).some(row => row.message === 'fixture direct' && row.from_device === 'mac'), 'direct mail on the pc')
+  // Should NOT: once a Guard is in the shared room (here on the pc), a plain post to Guard stays in it.
+  await join(pc.desk, 'Guard', 'pc-desk')
+  await until(() => mac.desk.store.remoteMembers('pc-desk').some(row => row.alias === 'Guard' && row.joined), 'Guard on the pc in pc-desk')
+  const stays = await mac.desk.service.call('post', { room: 'pc-desk', from: 'DeskLane', to: 'Guard', message: 'fixture for the room' })
+  assert.equal(stays.project, undefined); assert.equal(stays.room, 'pc-desk')
 })
