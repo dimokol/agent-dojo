@@ -11,7 +11,9 @@
 #   - a command line names it, or (for a path inside a git repo) a process that isn't an agent CLI
 #     has its cwd in that repo or a command line names the repo;
 #   - it is an app's cache (apps.tsv in the keep-lists folder) and the app runs;
-#   - it matches never-touch.txt.
+#   - it matches never-touch.txt or holds a match, or it is or sits in a .git or .env file;
+#   - it holds a git checkout (package-manager caches aside).
+# A path reached through a symlink is checked as its real path too.
 # This script's own process chain, up to the agent that ran it, is left out: its command lines
 # name the very paths being checked.
 
@@ -23,7 +25,7 @@ while (( $# )); do
   case $1 in
     --rm) do_rm=1; shift ;;
     --) shift; break ;;
-    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
     *) break ;;
   esac
 done
@@ -46,6 +48,8 @@ for pid in ${(k)PCMD}; do c=${${PCMD[$pid]}%% *}; [[ ${c:t} == (claude|codex) ]]
 for pid in ${(k)PCMD}; do
   c=${${PCMD[$pid]}%% *}; [[ -n ${AGENT[${PPIDOF[$pid]}]} && ${c:t} == (-|)(zsh|bash|sh|fish) ]] && AGENT[$pid]=1
 done
+# Without lsof the open-file and cwd checks would silently pass everything: stop instead.
+command -v lsof >/dev/null || { print -u2 "lsof is missing; without it nothing can be checked for use, so nothing is deleted."; exit 1; }
 for l in ${(f)"$(lsof -a -d cwd -Fpn 2>/dev/null)"}; do
   case $l in p*) pid=${l#p} ;; n*) PCWD[$pid]=${l#n} ;; esac
 done
@@ -54,13 +58,20 @@ open=$(lsof -Fpn 2>/dev/null | awk -v self=" ${(k)SELF} " '
   /^p/ { skip = index(self, " " substr($0, 2) " ") > 0; next }
   /^n/ && !skip { print substr($0, 2) }')
 
-typeset -a NEVER APPDIR APPBUN
+# Built-ins as in scan.sh: a repo's .git and its .env files. Each entry also goes in as a real
+# path, since lsof and ${p:A} see real paths.
+typeset -a NEVER=('*/.git' '*/.env*') APPDIR APPBUN
 if [[ -f $conf/never-touch.txt ]]; then
   while IFS=$'\t' read -r e _; do
     [[ -z $e || $e == \#* ]] && continue
     e=${e/#\~/$HOME}; while [[ $e == ?*/ ]]; do e=${e%/}; done; NEVER+=("$e")
+    if [[ $e != *[*?]* ]]; then [[ -e $e ]] && NEVER+=("${e:A}")
+    else d=${${e%%[*?]*}%/*}; [[ -d $d ]] && NEVER+=("${d:A}${e#$d}"); fi
   done < "$conf/never-touch.txt"
+  NEVER=(${(u)NEVER})
 fi
+# Package-manager caches keep bare git repos of their own (uv git-v0, cargo git): no user checkout.
+PM_CACHES=("$HOME/.cache/uv" "$HOME/.cache/pip" "$HOME/.cargo/git" "$HOME/.cargo/registry" "$HOME/go/pkg/mod" "$HOME/.gradle/caches" "$HOME/.npm")
 if [[ -f $conf/apps.tsv ]]; then
   while IFS=$'\t' read -r e a _; do
     [[ -z $e || $e == \#* || -z $a ]] && continue
@@ -70,16 +81,30 @@ if [[ -f $conf/apps.tsv ]]; then
 fi
 
 why() {  # why PATH: REPLY = the reason PATH is held, empty when it may go
-  local p=$1 e i pid top g
+  local p=$1 e i pid top g hit pm=0
   REPLY=
   for e in $NEVER; do
     if [[ $e == *[*?]* ]]; then
       g=${e//(#m)[\#\(\)\|\~\^\[\]\<\>]/\\$MATCH}
-      [[ $p == ${~g} || $p == ${~g}/* ]] && { REPLY="never-touch ($e)"; return; }
+      [[ $p == ${~g} || $p == ${~g}/* ]] && { REPLY="never-touch ($(tilde "$e"))"; return; }
+      [[ $e == */.git || $e == */.env\* ]] && continue   # built-ins: every repo holds one
+      # A path that holds a match would delete it too.
+      if [[ $e == /* ]]; then
+        for hit in ${~g}(ND); do [[ $hit == "$p"/* ]] && { REPLY="never-touch ($(tilde "$hit"))"; return; }; done
+      elif [[ -d $p ]]; then
+        hit=$(find "$p" -maxdepth 8 -path "$e" -print -quit 2>/dev/null)
+        [[ -n $hit ]] && { REPLY="never-touch ($(tilde "$hit"))"; return; }
+      fi
     else
       [[ $p == "$e" || $p == "$e"/* || $e == "$p"/* ]] && { REPLY="never-touch ($(tilde "$e"))"; return; }
     fi
   done
+  # A git checkout inside (a project folder, pip -e sources in .venv/src) may hold unpushed work.
+  for e in $PM_CACHES; do [[ $p == "$e" || $p == "$e"/* ]] && pm=1; done
+  if (( ! pm )) && [[ -d $p ]]; then
+    hit=$(find "$p" -maxdepth 4 -name .git -print -quit 2>/dev/null)
+    [[ -n $hit ]] && { REPLY="holds a git checkout: $(tilde "${hit:h}")"; return; }
+  fi
   e=$(print -r -- "$open" | awk -v p="$p" '$0 == p || index($0, p "/") == 1 { print; exit }')
   [[ -n $e ]] && { REPLY="open: $e"; return; }
   for pid in ${(k)PCWD}; do
@@ -115,7 +140,8 @@ for p in "$@"; do
   p=${p/#\~/$HOME}; while [[ $p == ?*/ ]]; do p=${p%/}; done
   [[ -e $p || -L $p ]] || { print -r -- "gone   $(tilde "$p")"; continue; }
   p=${p:a}
-  why "$p"
+  # lsof reports real paths, so a path given through a symlink is checked as its real path too.
+  why "$p"; [[ -z $REPLY && ${p:A} != $p ]] && why "${p:A}"
   if [[ -n $REPLY ]]; then print -r -- "HELD   $(tilde "$p")  ($REPLY)"; bad=1; continue; fi
   if (( ! do_rm )); then print -r -- "ok     $(tilde "$p")"; continue; fi
   k=$(du -xsk "$p" 2>/dev/null | awk '{ print $1 }'); b=$(freek)

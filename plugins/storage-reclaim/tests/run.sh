@@ -295,6 +295,19 @@ case "$o" in *"HELD   ~/Library/Caches/keepme  (never-touch"*) s=ok;; *) s=bad;;
 case "$o" in *"HELD   ~/Documents/busy-app/node_modules  (runs in ~/Documents/busy-app"*) s=ok;; *) s=bad;; esac; check "recheck: a process in the repo holds its build output" $s
 case "$o" in *"ok     ~/Documents/agentproj/.next"*) s=ok;; *) s=bad;; esac; check "recheck: an agent CLI in the repo doesn't" $s
 [ "$st" -eq 1 ] && s=ok || s=bad; check "recheck: exits 1 when anything is held" $s
+# What scan.sh holds, recheck.sh holds too: symlinked paths, globs a folder holds, .git and checkouts.
+mkdir -p "$fake/real-dev/code/tool2/src"
+o=$(rrun -- "$fake/Dev/code/tool" "$fake/real-dev/code/tool2" "$C/appx" "$D/idle-app/.git" "$D/idle-app" "$fake/.cache/uv")
+case "$o" in *"HELD   ~/Dev/code/tool  ("*) s=ok;; *) s=bad;; esac; check "recheck: a process in a folder reached through a symlink holds it" $s
+case "$o" in *"HELD   ~/real-dev/code/tool2  (never-touch"*) s=ok;; *) s=bad;; esac; check "recheck: a never-touch entry under a symlink holds the real path" $s
+case "$o" in *"HELD   ~/Library/Caches/appx  (never-touch"*) s=ok;; *) s=bad;; esac; check "recheck: a folder holding a never-touch glob match is held" $s
+case "$o" in *"HELD   ~/Documents/idle-app/.git  (never-touch"*) s=ok;; *) s=bad;; esac; check "recheck: a .git folder is held" $s
+case "$o" in *"HELD   ~/Documents/idle-app  (holds a git checkout"*) s=ok;; *) s=bad;; esac; check "recheck: a folder holding a git checkout is held" $s
+case "$o" in *"ok     ~/.cache/uv"*) s=ok;; *) s=bad;; esac; check "recheck: a package manager's own git repos don't hold its cache" $s
+mb "$C/dropme-bare/blob" 1
+o=$(env -u XDG_CONFIG_HOME HOME="$fake" PATH=/usr/bin:/bin zsh "$rc" --rm -- "$C/dropme-bare" 2>&1); st=$?
+[ -e "$C/dropme-bare" ] && [ "$st" -ne 0 ] && s=ok || s=bad; check "recheck: without lsof nothing is deleted" $s
+case "$o" in *"lsof"*) s=ok;; *) s=bad;; esac; check "recheck: without lsof it says why" $s
 o=$(rrun --rm -- "$C/dropme"); st=$?
 [ ! -e "$C/dropme" ] && [ "$st" -eq 0 ] && s=ok || s=bad; check "recheck --rm deletes a path that passes" $s
 case "$o" in *"freed  ~/Library/Caches/dropme  du "*"df +"*) s=ok;; *) s=bad;; esac; check "recheck --rm prints what it freed" $s

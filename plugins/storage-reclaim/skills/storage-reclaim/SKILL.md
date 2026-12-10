@@ -70,7 +70,7 @@ What the scan already decided, so you don't redo it:
 ## 3. Delete
 
 Only what the user approved. If the table is more than about an hour old, scan again first. Right before deleting, re-check each row and skip and name anything that changed:
-- In use: the ACTIONS command for a delete row is `zsh scripts/recheck.sh --rm -- <paths>`. It re-checks open files, cwds, command lines, running apps (`apps.tsv`), dev processes in the repo and never-touch, deletes only the paths that pass, and prints what each freed (du and df) with free space before and after. Exit 1 means something was held: report the `HELD` lines. Run it as printed. A hand-rolled `ps | grep <path>` matches the command running it and marks everything in use.
+- In use: the ACTIONS command for a delete row is `zsh scripts/recheck.sh --rm -- <paths>`. It re-checks open files, cwds, command lines, running apps (`apps.tsv`), dev processes in the repo, never-touch, `.git` and `.env` files and folders that hold a git checkout (real paths too, through symlinks), deletes only the paths that pass, and prints what each freed (du and df) with free space before and after. Exit 1 means something was held: report the `HELD` lines. Run it as printed. A hand-rolled `ps | grep <path>` matches the command running it and marks everything in use.
 - `ask` rows: send direct mail to the named session (agent-chat `post` with `to`; a broadcast doesn't wake it). Wait for it to confirm it isn't building or running from the path before you run the row.
 - Idle rows: no new commit, edit or agent session in the project since the scan.
 - Worktree rows: still clean (`git status --porcelain --ignored`), nothing unpushed, local-only files still identical to the main checkout.
