@@ -21,7 +21,8 @@ async function world(t) {
   await service.call('create_room', { room: 'r', title: 'R' }); await service.call('join_room', { room: 'r', agent: 'lead', session: { id: 's1', runtime: 'manual' } })
   const env = { ...process.env, AGENT_CHAT_STATE_ROOT: stateRoot, AGENT_CHAT_ROOT: chatRoot, CLAUDE_CODE_SESSION_ID: 'none', PATH: `${path.dirname(process.execPath)}${path.delimiter}${process.env.PATH}` }
   const cli = (args, input = '') => spawnSync(process.execPath, [CLI, ...args], { input: typeof input === 'string' ? input : JSON.stringify(input), env, encoding: 'utf8' })
-  const hook = prompt => spawnSync('sh', [HOOK], { input: JSON.stringify({ session_id: 'x', cwd: projectRoot, prompt }), env, encoding: 'utf8' })
+  // A release folder has no hooks/ beside it: there the installer's own hook runs the same command.
+  const hook = prompt => fs.existsSync(HOOK) ? spawnSync('sh', [HOOK], { input: JSON.stringify({ session_id: 'x', cwd: projectRoot, prompt }), env, encoding: 'utf8' }) : cli(['prompt'], { session_id: 'x', cwd: projectRoot, prompt })
   return { base, projectRoot, stateRoot, chatRoot, service, cli, hook, grants: grantsFor({ stateRoot, chatRoot }) }
 }
 const reply = r => { assert.equal(r.status, 0, r.stderr); return r.stdout ? JSON.parse(r.stdout) : null }
