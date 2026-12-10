@@ -92,7 +92,10 @@ export function createStore({ root: givenRoot, projectRoot, stateRoot = path.joi
   // A post to a shared room waits here until the hub stores it, written under the room lock right
   // after the log line. If that write fails, the post reports the error and a retry with the same
   // idempotency_key writes it again (the hub drops a message ID it already has).
+  // A local_only record (mail from another project, for a session on this device) never goes: the
+  // hub refuses a sender holding no name in the room, so it would wait in the outbox for good.
   const toOutbox = (shared, record) => {
+    if (record.local_only) return
     ensureDirectory(outboxDir)
     atomicJson(path.join(outboxDir, `${record.id}.json`), { project: shared.project, room: shared.room, id: record.id, from: record.from, to: record.to,
       channel: record.channel, reply_to: record.reply_to, ts: record.ts, participant: record.from_id ?? undefined,
@@ -255,7 +258,9 @@ export function createStore({ root: givenRoot, projectRoot, stateRoot = path.joi
     const audience = state && isBroadcast(to) ? Object.values(state.rooms[room]?.members ?? {}).filter(member =>
       member.joined && member.participant_id !== from_id && member.after_cursor <= old.length).map(member => member.participant_id) : undefined
     const shared = sharedOf(room)
-    const record = { ...(state?{from_id,to_id:isBroadcast(to)?null:(shared && remoteHolder(state.rooms[room], to)) || (owner(state,to)?.id??null)}:{}), id: crypto.randomUUID(), ts: new Date().toISOString(), from, to, channel, reply_to: reply_to ?? null, message, ...policy, ...(from_project ? { from_project } : {}), ...(audience ? { audience } : {}), ...(idempotency_key ? { idempotency_key } : {}) }
+    // Mail from another project in a shared room is for the recipient's session on this device only.
+    const local_only = Boolean(shared && from_project)
+    const record = { ...(state?{from_id,to_id:isBroadcast(to)?null:(shared && !local_only && remoteHolder(state.rooms[room], to)) || (owner(state,to)?.id??null)}:{}), id: crypto.randomUUID(), ts: new Date().toISOString(), from, to, channel, reply_to: reply_to ?? null, message, ...policy, ...(from_project ? { from_project } : {}), ...(local_only ? { local_only } : {}), ...(audience ? { audience } : {}), ...(idempotency_key ? { idempotency_key } : {}) }
     append(paths(room).log, JSON.stringify(record) + '\n')
     if (shared) toOutbox(shared, record)
     const current = records(room)
