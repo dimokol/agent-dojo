@@ -21,6 +21,7 @@ import { isVerifiedVersion, sessionClaudeVersion, versionCheckOff } from './clau
 import { shownInInbox, transcriptOf } from './transcript-receipts.mjs'
 import { clearRing, defaultWakeDir, sweepWakeFiles, wakeMode } from './wake-ring.mjs'
 import { syncFor } from './sync.mjs'
+import { grantsFor, sessionOf } from './grants-local.mjs'
 import { roomElsewhere, nameElsewhere, projectRootOf } from './other-projects.mjs'
 import { readHandoffs, handoffChain, handoffRefusal, clearHandoffs } from './handoffs.mjs'
 export { projectRoot } from './project-scope.mjs'
@@ -989,6 +990,17 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
           const sync = currentSync(), here = sync?.device?.name ?? 'this machine'
           return [...rows.map(row => ({ ...row, device: here })), ...store.remoteMembers(args.room).map(row => ({ name: row.alias, device: row.device_name, runtime: row.runtime,
             joined: row.joined, status: row.joined ? 'joined' : 'closed', wakeable: row.joined && sync?.outlook(row.device).state === 'sent' }))]
+        }
+        case 'ask_go': case 'grant_status': case 'withdraw_go': {
+          await ensureJoined(args.room, args.agent)
+          const bound = identity(args.room, args.agent)
+          // The conversation is what a guard sees as its session; a new one starts with no go.
+          const session = sessionOf(nativeSession) ?? `manual:${bound.sessionId}`
+          const grants = grantsFor({ stateRoot: store.stateRoot, chatRoot: store.root })
+          if (name === 'withdraw_go') return grants.withdraw(args.id, session)
+          if (name === 'grant_status') return grants.status(args.id, session, { use: args.use === true })
+          const ask = grants.ask({ name: bound.agent, project: store.project, room: args.room, session, action: args.action, commands: args.commands, cwd: args.cwd, project_root: store.projectRoot })
+          return { id: ask.id, status: 'waiting', note: `Tell the user you're waiting for "go ${bound.agent}" and what for, then end your turn. A message wakes you when they answer; only grant_status counts.` }
         }
         case 'unread': return store.unreadReport()
         // No membership needed and none made: the dismissal records the caller's session identity.
