@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { atomicJson, locked } from './store-files.mjs'
-import { trustedClaudeCommand, runningClaudeVersion, processExecutable } from './native-session.mjs'
+import { trustedClaudeCommand, runningClaudeVersion, processExecutable, claudeInstallPath } from './native-session.mjs'
 import { distribution } from './distribution.mjs'
 import { modeIs, ownedByMe } from './platform.mjs'
 
@@ -50,8 +50,8 @@ function readRecords(stateRoot) {
 export function installedClaudeVersion() {
   const binary = fs.realpathSync(path.join(os.homedir(), '.local/bin/claude'))
   if (!trustedClaudeCommand(binary)) throw Error('Unsupported Claude installation')
-  const version = path.basename(binary)
-  if (!VERSION.test(version)) throw Error('Unknown Claude version')
+  const version = claudeInstallPath(binary)?.version
+  if (!VERSION.test(version ?? '')) throw Error('Unknown Claude version')
   return version
 }
 

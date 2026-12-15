@@ -146,25 +146,46 @@ export function codexBinary(home = os.homedir(), { resolve = true } = {}) {
   for (const candidate of candidates) { try { const real = fs.realpathSync(candidate); return resolve ? real : candidate } catch {} }
   return candidates[0]
 }
-export function runningClaudeVersion(executable) {
-  if (typeof executable !== 'string' || path.dirname(executable) !== path.join(os.homedir(), '.local/share/claude/versions')) return undefined
-  const version = path.basename(executable)
-  // A prerelease build reads as unknown: session records, verification and the version gate all
-  // take plain x.y.z only, and with the check off an unknown version still wakes.
-  return /^\d+\.\d+\.\d+$/.test(version) ? version : undefined
+// Where a version's executable sits in the native install, or null. Two layouts:
+//   versions/<x.y.z>, the executable itself (every version before 2.1.347), and
+//   versions/bundles/<x.y.z>@<hex>.<hex>/claude.app/Contents/MacOS/claude (2.1.347 on macOS,
+//   where versions/<x.y.z> became a link to it).
+// folders lists every folder between versions and the file, for the owner and mode checks.
+const VERSION_NAME = /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/
+const BUNDLE_NAME = /^(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?)@[0-9a-f]+\.[0-9a-f]+$/
+const BUNDLE_TAIL = ['claude.app', 'Contents', 'MacOS', 'claude']
+export function claudeInstallPath(file, home = os.homedir()) {
+  if (typeof file !== 'string' || !path.isAbsolute(file) || file.includes('\0') || path.normalize(file) !== file) return null
+  const versions = path.join(home, '.local/share/claude/versions')
+  if (path.dirname(file) === versions) return VERSION_NAME.test(path.basename(file)) ? { version: path.basename(file), folders: [] } : null
+  const bundles = path.join(versions, 'bundles')
+  const parts = path.relative(bundles, file).split(path.sep)
+  const match = parts.length === 5 && BUNDLE_TAIL.every((part, index) => parts[index + 1] === part) && BUNDLE_NAME.exec(parts[0])
+  if (!match) return null
+  const folders = [bundles]
+  for (const part of parts.slice(0, 4)) folders.push(path.join(folders.at(-1), part))
+  return { version: match[1], folders }
 }
 
-export function trustedClaudeCommand(command) {
+export function runningClaudeVersion(executable, home = os.homedir()) {
+  const version = claudeInstallPath(executable, home)?.version
+  // A prerelease build reads as unknown: session records, verification and the version gate all
+  // take plain x.y.z only, and with the check off an unknown version still wakes.
+  return /^\d+\.\d+\.\d+$/.test(version ?? '') ? version : undefined
+}
+
+export function trustedClaudeCommand(command, home = os.homedir()) {
   if (typeof command !== 'string' || !path.isAbsolute(command) || command.includes('\0') || path.normalize(command) !== command) return false
-  if (WINDOWS) return trustedWindowsClaude(command)
-  const installation = path.join(os.homedir(), '.local/share/claude')
+  if (WINDOWS) return trustedWindowsClaude(command, home)
+  const installation = path.join(home, '.local/share/claude')
   const versions = path.join(installation, 'versions')
-  const alias = path.join(os.homedir(), '.local/bin/claude')
-  if (command !== alias && path.dirname(command) !== versions) return false
+  const alias = path.join(home, '.local/bin/claude')
+  if (command !== alias && !claudeInstallPath(command, home)) return false
   try {
     const canonical = fs.realpathSync(command)
-    if (path.dirname(canonical) !== versions || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(path.basename(canonical))) return false
-    for (const directory of [installation, versions]) {
+    const install = claudeInstallPath(canonical, home)
+    if (!install) return false
+    for (const directory of [installation, versions, ...install.folders]) {
       const stat = fs.lstatSync(directory)
       if (!stat.isDirectory() || !ownedByMe(stat) || hasModeBits(stat, 0o022)) return false
     }
