@@ -10,9 +10,19 @@ said=${line#*'"prompt":"'}
 said=${said#"${said%%[! ]*}"}
 case $said in
   [Gg][Oo]' '* | [Ss][Tt][Oo][Pp]' '*)
-    command -v node >/dev/null 2>&1 || exit 0
     line=$line$(cat)
-    out=$(printf '%s' "$line" | node "${0%/*}/../server/go-cli.mjs" prompt 2>/dev/null)
+    out=$(printf '%s' "$line" | node "${0%/*}/../server/go-cli.mjs" prompt 2>/dev/null) || {
+      # It could not run. "stop some-lane" must not reach the model as if it had worked.
+      out= name=${said#* }
+      name=${name%%'"'*}
+      name=${name#"${name%%[! ]*}"}
+      case $name in
+        *' standing'*) bad=1 ;;
+        *' '[!\ ]*) bad= ;;
+        *) bad=1 ;;
+      esac
+      [ -z "$bad" ] || out='{"decision":"block","reason":"agent-chat: this could not be checked, so nothing was approved or stopped. A go you gave may still be running; close that session to be sure. If this was an ordinary prompt, add a few words and send it again."}'
+    }
     [ -z "$out" ] || { printf '%s' "$out"; exit 0; }
     ;;
 esac

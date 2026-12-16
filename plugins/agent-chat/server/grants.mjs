@@ -129,6 +129,8 @@ export function createGrants({ stateRoot, device = { id: 'local', name: 'this ma
     : entry.go ? (entry.spent && entry.ask.kind !== 'standing' ? 'used' : now() < expiry(entry) ? 'granted' : 'expired')
     : now() < expiry(entry) ? 'waiting' : 'expired'
   const mine = entry => entry.ask.device === device.id
+  // A go whose call can still run. A session that claimed one (status 'used') may not have run it yet.
+  const running = e => e.go && !e.withdrawn && !e.stopped && now() < e.go.until && !(e.spent && Object.keys(e.used ?? {}).length >= e.ask.commands.length && e.ask.kind === 'once')
   function change(work) {
     ensureDirectory(stateRoot); ensureDirectory(dir)
     return locked(files.state, () => {
@@ -188,7 +190,7 @@ export function createGrants({ stateRoot, device = { id: 'local', name: 'this ma
   const endGos = (state, name, at, sessions) => {
     const wanted = name.toLowerCase()
     state.stops[wanted] = Math.max(state.stops[wanted] ?? 0, at)
-    const hits = Object.values(state.asks).filter(e => (e.ask.name.toLowerCase() === wanted || (mine(e) && sessions.includes(e.ask.session))) && (statusOf(e) === 'granted' || (e.ask.kind === 'standing' && statusOf(e) === 'waiting')))
+    const hits = Object.values(state.asks).filter(e => (e.ask.name.toLowerCase() === wanted || (mine(e) && sessions.includes(e.ask.session))) && (running(e) || (e.ask.kind === 'standing' && statusOf(e) === 'waiting')))
     for (const entry of hits) entry.stopped = at
     return hits.length
   }

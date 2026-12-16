@@ -59,7 +59,7 @@ function check(args) {
 
 const [command, ...args] = process.argv.slice(2)
 try {
-  if (command === 'prompt') { try { prompt() } catch (error) { process.stderr.write(`${error.message}\n`) } }
+  if (command === 'prompt') prompt()
   else if (command === 'check') process.exitCode = check(args) ? 0 : 1
   else if (command === 'page') {
     const url = new URL(args[0])

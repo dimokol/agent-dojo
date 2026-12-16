@@ -185,6 +185,18 @@ test('stop also ends a one-use go, and one asked under an earlier name', t => {
   assert.equal(w.check(), false); assert.equal(w.g.status(b.id, 's1').verified, false)
   const c = w.ask(); w.clock.t += 1; w.approve([c]); assert.equal(w.check(), true, 'a go after the stop counts')
 })
+test('stop ends a go the session already claimed but has not run yet', t => {
+  for (const stop of [w => w.g.stop('lead'), w => { w.g.receive({ device: 'd-cccccccccccc', go: 'stop', body: { name: 'lead', at: w.clock.t } }); return 1 }]) {
+    const w = world(t), a = w.ask(); w.approve([a]); w.g.status(a.id, 's1', { use: true })
+    assert.equal(w.g.status(a.id, 's1').status, 'used')
+    w.clock.t += 1; assert.equal(stop(w), 1)
+    assert.equal(w.check(), false); assert.equal(w.g.status(a.id, 's1').status, 'stopped')
+  }
+})
+test('stop leaves a go alone once its command has run', t => {
+  const w = world(t), a = w.ask(); w.approve([a]); assert.equal(w.check(), true)
+  w.clock.t += 1; assert.equal(w.g.stop('lead'), 0); assert.equal(w.g.status(a.id, 's1').status, 'used')
+})
 test('removing a passkey ends every go it gave', t => {
   const w = world(t), a = w.ask(), s = standing(w); w.approve([a, s])
   w.g.removeKey(w.phone.id)

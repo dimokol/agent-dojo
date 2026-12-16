@@ -22,7 +22,7 @@ async function world(t) {
   const env = { ...process.env, AGENT_CHAT_STATE_ROOT: stateRoot, AGENT_CHAT_ROOT: chatRoot, CLAUDE_CODE_SESSION_ID: 'none', PATH: `${path.dirname(process.execPath)}${path.delimiter}${process.env.PATH}` }
   const cli = (args, input = '') => spawnSync(process.execPath, [CLI, ...args], { input: typeof input === 'string' ? input : JSON.stringify(input), env, encoding: 'utf8' })
   // A release folder has no hooks/ beside it: there the installer's own hook runs the same command.
-  const hook = prompt => fs.existsSync(HOOK) ? spawnSync('sh', [HOOK], { input: JSON.stringify({ session_id: 'x', cwd: projectRoot, prompt }), env, encoding: 'utf8' }) : cli(['prompt'], { session_id: 'x', cwd: projectRoot, prompt })
+  const hook = prompt => fs.existsSync(HOOK) ? spawnSync('sh', [HOOK.replaceAll('\\', '/')], { input: JSON.stringify({ session_id: 'x', cwd: projectRoot, prompt }), env, encoding: 'utf8' }) : cli(['prompt'], { session_id: 'x', cwd: projectRoot, prompt })
   return { base, projectRoot, stateRoot, chatRoot, service, cli, hook, grants: grantsFor({ stateRoot, chatRoot }) }
 }
 const reply = r => { assert.equal(r.status, 0, r.stderr); return r.stdout ? JSON.parse(r.stdout) : null }
@@ -52,6 +52,15 @@ test('go <name> standing raises one request to confirm, and stop ends the go', a
   assert.equal(w.cli(['check', 'merges'], call).status, 1)
   assert.equal(reply(w.hook('stop lead')).decision, 'block')
   assert.equal(w.cli(['check', 'pushes'], call).status, 1)
+})
+test('a go or stop that could not be checked is never passed on as a prompt', { skip: !fs.existsSync(HOOK) && 'the installer writes its own hook' }, t => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agent-chat-hook-'))); t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  for (const sub of ['hooks', 'server']) fs.mkdirSync(path.join(dir, sub))
+  fs.copyFileSync(HOOK, path.join(dir, 'hooks', 'prompt.sh'))
+  const run = (prompt, env = process.env) => spawnSync('sh', [path.join(dir, 'hooks', 'prompt.sh').replaceAll('\\', '/')], { input: JSON.stringify({ prompt }), env: { ...env, AGENT_CHAT_STATE_ROOT: path.join(dir, 'state') }, encoding: 'utf8' })
+  fs.writeFileSync(path.join(dir, 'server', 'go-cli.mjs'), "throw new Error('damaged')")
+  for (const p of ['stop lead', 'go lead', 'stop  lead ', 'go lead standing 3h']) { const out = reply(run(p)); assert.equal(out?.decision, 'block', p); assert.match(out.reason, /could not/) }
+  for (const p of ['stop the server please', 'go on and fix it']) assert.equal(reply(run(p)), null, p)
 })
 test('a standing go that cannot be read says how to write it', async t => {
   const w = await world(t)
