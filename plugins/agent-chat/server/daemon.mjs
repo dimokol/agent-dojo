@@ -25,6 +25,7 @@ import { openDaemonConnection, serveConnection, startupErrorText } from './serve
 import { adoptProcess, releaseProcess } from './native-session.mjs'
 import { hasModeBits, ownedByMe, WINDOWS, WIN_HELPER, windowsFolderPrivate } from './platform.mjs'
 import { randomBytes } from 'node:crypto'
+import { approvalPageFor } from './approval-page.mjs'
 
 // The only environment a tab hands over. Anything else (tokens, the tab's whole shell) stays home.
 export const HELLO_ENV = ['CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME',
@@ -142,6 +143,8 @@ export function startDaemon(socketPath, { idleMs = Number(process.env.AGENT_CHAT
       try { connection = await openDaemonConnection({ env: hello.env, proc }) }
       catch (error) { log(`connection refused: ${String(error?.message ?? error).slice(0, 200)}`); return refuse(startupErrorText(error, hello.env)) }
       if (state === 'closed' || socket.destroyed) { try { connection.service.close() } catch {} ; return }
+      // The approval page starts with the first tab, like the hub sync.
+      try { approvalPageFor({ stateRoot: connection.store.stateRoot, chatRoot: connection.store.root, log }) } catch (error) { log(`approval page: ${String(error?.message).slice(0, 200)}`) }
       socket.write('{"ok":true}\n')
       served = true
       serveConnection({ ...connection, lines: relay, write: (text, callback) => socket.destroyed ? callback?.(new Error('closed')) : socket.write(text, callback) })

@@ -282,6 +282,39 @@ How it works:
 Bodies travel in plain text inside Tailscale's encryption; the envelope has a slot for
 end-to-end encryption, which comes before any hub that isn't your own machine.
 
+## Approve from your phone (optional)
+
+A session that needs your go can ask for it with `ask_go`. You approve on a page on your phone,
+confirmed with a passkey your phone unlocks. `grant_status` is the only thing that tells the
+session you did. With the hub, a request from one machine can be approved on another machine's page.
+
+In any Claude tab, as the whole prompt:
+
+- `go <name>` puts that session's requests at the top of the page. It approves nothing by itself.
+- `go <name> standing 3h` asks for a standing go on commits and pushes. Add `for merges, deploys`
+  (or `force pushes`, `deletes`, `unread closes`) to name something else.
+- `stop <name>` ends every go that session has, on every machine. It needs no phone.
+
+A go for a request works once, within 30 minutes of your approval.
+
+Set up once per machine, from a terminal:
+
+1. Install Tailscale on the phone and the machine, with HTTPS certificates on, then run
+   `tailscale serve --bg 47391`.
+2. `node server/go-cli.mjs page https://<machine>.<tailnet>.ts.net <your Tailscale login>`. The
+   page starts with the shared daemon, and only that login can open it.
+3. `node server/go-cli.mjs enroll` prints a code for 10 minutes. Open the page on the phone, type
+   the code and create the passkey. Choose one that stays on the phone; a synced one is refused.
+4. For a second machine: `keys` on the first prints a key code, and `trust <code>` on the second
+   accepts it. Then repeat steps 1 to 3 there. Its new passkey is trusted once you confirm it on
+   the first machine's page; carry its code back with `keys` and `trust` the same way.
+
+If you lose the phone, run `node server/go-cli.mjs untrust <id>` on every machine: that also ends
+every go it gave. To start again after removing the last passkey, delete `<state root>/grants/keys.json`.
+
+What it doesn't stop: an agent runs as you, so one that sets out to edit the state folder, or to
+put its own page at your machine's address, can still cheat.
+
 ## Troubleshooting
 
 - The agent can't see the tools: restart Claude Code, or `/mcp` and reconnect agent-chat. If
