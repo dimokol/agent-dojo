@@ -144,3 +144,20 @@ test('post refuses a sender name a session renamed away from', async t => {
   assert.equal(f.store.memberships().some(m => m.agent === 'Lane'), false)
   await assert.rejects(f.cli(['post', '--project', 'one', '--room', 'room', '--from', 'Lane', '--to', 'Renamed', '--message', 'x']), /participant's name/)
 })
+
+// Review of #47: the two ways around the checks above.
+test('post refuses a sender name a handoff passes on, and a handoff that leads to another device', async t => {
+  const f = fixture(t)
+  f.store.createRoom({ room: 'room', title: 'Room' })
+  f.store.join({ room: 'room', agent: 'Lane', session: { id: 'lane', runtime: 'manual' } })
+  f.store.adoptSharedRoom({ room: 'shared', title: 'shared', project: 'example.com/owner/repo' })
+  f.store.setRemoteMember('shared', { alias: 'Remote', device: 'pc', device_name: 'pc', participant: 'p1', joined: true, runtime: 'claude' })
+  recordHandoffs(f.env.AGENT_CHAT_STATE_ROOT, [{ project: 'one', name: 'Old', to: 'NotYet', by: [] }, { project: 'one', name: 'Away', to: 'Remote', by: [] }])
+  for (const from of ['NotYet', 'notyet']) {
+    await assert.rejects(f.cli(['post', '--project', 'one', '--room', 'room', '--from', from, '--to', 'Lane', '--message', 'x']), /participant's name/)
+  }
+  await assert.rejects(f.cli([...base, '--to', 'Away', '--message', 'x']), /handed off to Remote, a session on another device/)
+  // A successor that hasn't joined yet still gets the mail when it does.
+  assert.equal(JSON.parse(await f.cli([...base, '--to', 'Old', '--message', 'fixture'])).to, 'NotYet')
+  assert.deepEqual(f.store.history({ room: 'room' }).map(row => row.to), ['NotYet'])
+})

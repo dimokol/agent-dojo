@@ -46,7 +46,8 @@ export async function scriptPost({ root, stateRoot, env = process.env, project, 
   // A script must not speak as a lane or a person: a --from that a session holds or held here is refused.
   const lower = from.toLowerCase(), records = readHandoffs(stateRoot).projects[store.project]
   if (store.ownerName(from) || store.memberships().some(member => member.agent.toLowerCase() === lower) ||
-      Object.hasOwn(records ?? {}, lower) || rooms.some(name => store.remoteMembers(name).some(row => String(row.alias).toLowerCase() === lower)))
+      Object.hasOwn(records ?? {}, lower) || Object.values(records ?? {}).some(record => String(record?.to ?? '').toLowerCase() === lower) ||
+      rooms.some(name => store.remoteMembers(name).some(row => String(row.alias).toLowerCase() === lower)))
     throw new Error(`${from} is a participant's name in ${project}; a script posts under a name of its own. Nothing was sent.`)
   // Mail to a name nobody here has used would wait for good.
   const toLower = to.toLowerCase()
@@ -57,6 +58,10 @@ export async function scriptPost({ root, stateRoot, env = process.env, project, 
   if (chain.length) {
     if (!chain.at(-1).to) throw new Error(handoffRefusal(chain))
     target = chain.at(-1).to
+    // A successor that hasn't joined yet gets the mail when it does; one on another device never would.
+    const remote = new Set(rooms.flatMap(name => store.remoteMembers(name).map(row => String(row.alias).toLowerCase())))
+    if (remote.has(target.toLowerCase()) && !store.memberships().some(member => member.agent.toLowerCase() === target.toLowerCase()))
+      throw new Error(`${to} handed off to ${target}, a session on another device; a script posts to a room on this machine only. Nothing was sent.`)
     note = `${to} handed off; sent to ${target}`
   }
   const posted = store.post({ room, from, to: target, message, ...(fyi ? { fyi: true } : {}) })
