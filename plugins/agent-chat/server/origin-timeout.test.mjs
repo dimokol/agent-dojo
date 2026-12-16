@@ -37,10 +37,16 @@ test('a project whose origin could not be told is asked about again, not left ou
   // Only the sync's own retry may find it, so the test listens and doesn't ask.
   const found = [], add = sync.addProject
   sync.addProject = async (...args) => { const key = await add.apply(sync, args); if (key) found.push(key); return key }
-  assert.equal(await sync.addProject(dir, {}), null)
+  assert.equal(await sync.addProject(dir, {}), undefined)      // null would say it has none
   execFileSync('git', ['init', '-q', dir]); execFileSync('git', ['-C', dir, 'remote', 'add', 'origin', 'https://github.com/me/late.git'])
   for (let i = 0; i < 100 && !found.length; i++) await new Promise(r => setTimeout(r, 50))
   assert.deepEqual(found, ['github.com/me/late'])
+})
+test('the limit holds when the command leaves a child that keeps its output open', async () => {
+  // A git shim or wrapper: ending it doesn't end what it started.
+  const child = 'setTimeout(() => {}, 6000)', wrapper = `require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(child)}], { stdio: 'inherit' }); setTimeout(() => {}, 6000)`
+  const started = Date.now(), slow = await runOutput(process.execPath, ['-e', wrapper], { timeoutMs: 1000 })
+  assert.equal(slow.code, null); assert.ok(Date.now() - started < 4000, `took ${Date.now() - started} ms`)
 })
 test('a command that overruns is ended and has no exit code', async () => {
   const started = Date.now(), slow = await runOutput(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { timeoutMs: 300 })

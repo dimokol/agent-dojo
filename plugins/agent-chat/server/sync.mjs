@@ -420,7 +420,7 @@ export function createSync({ stateRoot, chatRoot, now = Date.now, retryMs = 30_0
     async addProject(projectRoot, store, tries = ORIGIN_TRIES) {
       const key = await projectKey(projectRoot)
       if (key === undefined && tries > 1 && !stopped) setTimeout(() => { if (!stopped) this.addProject(projectRoot, store, tries - 1).catch(() => {}) }, originRetryMs).unref()
-      if (!key) return null
+      if (!key) return key      // null: no origin; undefined: git couldn't tell
       if (!projects.has(key)) { projects.set(key, { store: store ?? createStore({ root: chatRoot, projectRoot, stateRoot }), subscribed: false }); abort?.abort(); wakeLoop?.() }
       return key
     },

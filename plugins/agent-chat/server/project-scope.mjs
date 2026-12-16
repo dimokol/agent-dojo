@@ -47,7 +47,12 @@ export function runOutput(file, args, { timeoutMs = 2000, ...options } = {}) {
     const out = { code: null, stdout: '', stderr: '' }
     let child
     try { child = spawn(file, args, { windowsHide: true, ...options, stdio: ['ignore', 'pipe', 'pipe'] }) } catch (error) { return resolve({ ...out, error }) }
-    const timer = setTimeout(() => child.kill(), timeoutMs)
+    // The kill ends only this process. A child it started can keep the output open for as long as it
+    // likes, so half a second later the wait ends too.
+    let timer = setTimeout(() => {
+      child.kill()
+      timer = setTimeout(() => { child.stdout?.destroy(); child.stderr?.destroy(); resolve({ ...out, code: null }) }, 500)
+    }, timeoutMs)
     // First: a spawn that fails for want of file descriptors leaves no streams and reports here later.
     child.on('error', error => { clearTimeout(timer); resolve({ ...out, code: null, error }) })
     for (const name of ['stdout', 'stderr']) { child[name]?.setEncoding('utf8'); child[name]?.on('data', chunk => { out[name] += chunk }) }
