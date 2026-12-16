@@ -22,7 +22,8 @@ import { scriptPost } from './script-post.mjs'
 //     The one command that writes (handoffs.json). Lists under damaged any project it couldn't read.
 //   chat-cli.mjs post --project <p> --room <r> --from <name> --to <name> [--fyi] [--message <text>] [--json]
 //     direct mail from a script that is not a tab (slots wakes the next lane with it). The text comes
-//     from --message or stdin. No broadcast; the room must exist; the sender never joins. A handed-off
+//     from --message or stdin. No broadcast; the room must exist on this machine only and the recipient
+//     be a name seen in the project; the sender never joins and can't use a session's or agent-chat's name. A handed-off
 //     name is followed to its successor. Rings like the MCP post (script-post.mjs).
 // Exit 0 with the answer, 2 for a usage error, 1 when the lookup itself failed (callers: unknown).
 const USAGE = 'usage: chat-cli.mjs unread --session <id> [--json] | owner <name> [--project <p>] [--json] | handoff --session <id> [--to <name>] [--json] | post --project <p> --room <r> --from <name> --to <name> [--fyi] [--message <text>] [--json]'

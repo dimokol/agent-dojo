@@ -102,3 +102,45 @@ test('post refuses a sender name known only from a handoff record, in any case',
     await assert.rejects(f.cli(['post', '--project', 'one', '--room', 'room', '--from', from, '--to', 'Lane', '--message', 'x']), /participant's name/)
   }
 })
+
+// Review of #45 (2026-12-16): the gaps below were all reachable before these checks.
+test('post refuses a sender name a session on another device holds, in any case', async t => {
+  const f = fixture(t)
+  f.store.createRoom({ room: 'room', title: 'Room' })
+  f.store.join({ room: 'room', agent: 'Lane', session: { id: 'lane', runtime: 'manual' } })
+  f.store.adoptSharedRoom({ room: 'shared', title: 'shared', project: 'example.com/owner/repo' })
+  f.store.setRemoteMember('shared', { alias: 'Remote', device: 'pc', device_name: 'pc', participant: 'p1', joined: true, runtime: 'claude' })
+  for (const from of ['Remote', 'REMOTE']) {
+    await assert.rejects(f.cli(['post', '--project', 'one', '--room', 'room', '--from', from, '--to', 'Lane', '--message', 'x']), /participant's name/)
+  }
+  assert.equal(f.rung.length, 0)
+})
+
+test('post refuses a shared room, so nothing waits in the outbox for a hub that will refuse it', async t => {
+  const f = fixture(t)
+  f.store.adoptSharedRoom({ room: 'shared', title: 'shared', project: 'example.com/owner/repo' })
+  f.store.join({ room: 'shared', agent: 'Lane', session: { id: 'lane', runtime: 'manual' } })
+  await assert.rejects(f.cli(['post', '--project', 'one', '--room', 'shared', '--from', 'slots', '--to', 'Lane', '--message', 'x']), /shared across devices/)
+  assert.equal(f.store.history({ room: 'shared' }).length, 0)
+  assert.equal(fs.existsSync(path.join(f.env.AGENT_CHAT_STATE_ROOT, 'sync', 'outbox')) && fs.readdirSync(path.join(f.env.AGENT_CHAT_STATE_ROOT, 'sync', 'outbox')).length, false)
+})
+
+test('post refuses the names agent-chat itself uses, and a recipient never seen in the project', async t => {
+  const f = fixture(t)
+  f.store.createRoom({ room: 'room', title: 'Room' })
+  f.store.join({ room: 'room', agent: 'Lane', session: { id: 'lane', runtime: 'manual' } })
+  for (const from of ['approvals', 'Agent-Chat']) {
+    await assert.rejects(f.cli(['post', '--project', 'one', '--room', 'room', '--from', from, '--to', 'Lane', '--message', 'x']), /reserved/)
+  }
+  for (const to of ['ghost', 'slots']) await assert.rejects(f.cli([...base, '--to', to, '--message', 'x']), /no session named/)
+  assert.equal(f.store.history({ room: 'room' }).length, 0)
+})
+
+test('post refuses a sender name a session renamed away from', async t => {
+  const f = fixture(t)
+  f.store.createRoom({ room: 'room', title: 'Room' })
+  const lane = f.store.join({ room: 'room', agent: 'Lane', session: { id: 'lane', runtime: 'manual' } })
+  f.store.renameSession({ room: 'room', agent: 'Lane', sessionId: 'lane', participantId: lane.participant_id ?? f.store.memberships()[0].participant_id, name: 'Renamed' })
+  assert.equal(f.store.memberships().some(m => m.agent === 'Lane'), false)
+  await assert.rejects(f.cli(['post', '--project', 'one', '--room', 'room', '--from', 'Lane', '--to', 'Renamed', '--message', 'x']), /participant's name/)
+})
