@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { execFile, execFileSync } from 'node:child_process'
+import { spawn, execFileSync } from 'node:child_process'
 
 // strict: a git that could not answer (timed out, killed, or failed to start on a busy machine:
 // EAGAIN, EMFILE, ENOMEM) throws instead of falling back to the directory itself, which for a
@@ -38,16 +38,25 @@ export function projectRoot(start, { strict = false, timeoutMs = 3000 } = {}) {
   }
   return fromCommon(start, common)
 }
+// Runs a short command and reads all of its output. code is null when it couldn't start (then error
+// says why) or overran timeoutMs and was ended. Not execFile's timeout: when the daemon is blocked
+// past the deadline (a mass tab restart), that timeout destroys the output before it sees the exit,
+// then reports a clean exit with no output.
+export function runOutput(file, args, { timeoutMs = 2000, ...options } = {}) {
+  return new Promise(resolve => {
+    const out = { code: null, stdout: '', stderr: '' }
+    let child
+    try { child = spawn(file, args, { windowsHide: true, ...options, stdio: ['ignore', 'pipe', 'pipe'] }) } catch (error) { return resolve({ ...out, error }) }
+    const timer = setTimeout(() => child.kill(), timeoutMs)
+    // First: a spawn that fails for want of file descriptors leaves no streams and reports here later.
+    child.on('error', error => { clearTimeout(timer); resolve({ ...out, code: null, error }) })
+    for (const name of ['stdout', 'stderr']) { child[name]?.setEncoding('utf8'); child[name]?.on('data', chunk => { out[name] += chunk }) }
+    child.on('close', (code, signal) => { clearTimeout(timer); resolve({ ...out, code: signal ? null : code }) })
+  })
+}
 // The same answer without blocking: the shared daemon opens many tabs' connections in one thread,
 // and a git that takes seconds on a busy machine must not hold up the others.
-export function projectRootAsync(start, { strict = false, timeoutMs = 3000 } = {}) {
-  return new Promise((resolve, reject) => {
-    execFile(gitBinary(), GIT_ARGS(start), { encoding: 'utf8', timeout: timeoutMs }, (error, stdout) => {
-      try {
-        if (!error) return resolve(fromCommon(start, String(stdout).trim()))
-        // execFile reports git's own exit as a numeric code, a spawn failure as a string code.
-        resolve(failed(start, error, strict, Number.isInteger(error.code) && !error.signal && !error.killed))
-      } catch (failure) { reject(failure) }
-    })
-  })
+export async function projectRootAsync(start, { strict = false, timeoutMs = 3000 } = {}) {
+  const { code, stdout, error } = await runOutput(gitBinary(), GIT_ARGS(start), { timeoutMs })
+  return code === 0 ? fromCommon(start, stdout.trim()) : failed(start, error ?? {}, strict, code !== null)
 }

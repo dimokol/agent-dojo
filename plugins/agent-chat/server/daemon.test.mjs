@@ -65,7 +65,7 @@ function fixture() {
 }
 const daemons = root => {
   const out = spawnSync('/bin/ps', ['-axo', 'pid=,args='], { encoding: 'utf8' }).stdout
-  return out.split('\n').filter(line => line.includes(daemonScript) && line.includes(root) && !line.includes('agent-chat-bridge')).map(line => Number(line.trim().split(/\s+/)[0]))
+  return out.split('\n').filter(line => /daemon\.mjs/.test(line) && line.includes(root) && !line.includes('agent-chat-bridge')).map(line => Number(line.trim().split(/\s+/)[0]))
 }
 
 function client(fx, cwd, extraEnv = {}, script = daemonScript) {

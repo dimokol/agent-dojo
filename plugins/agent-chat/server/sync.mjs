@@ -12,12 +12,11 @@
 //   sync.lock        SQLite lock                      audit.log          metadata only, 1 MB x 3
 import fs from 'node:fs'
 import path from 'node:path'
-import { execFile } from 'node:child_process'
 import { DatabaseSync } from 'node:sqlite'
 import { loadDevice, deviceRequest, syncDir, HubError } from './device.mjs'
 import { normalizeOrigin, validProject } from './hub-protocol.mjs'
 import { ensureDirectory, readJson, atomicJson } from './store-files.mjs'
-import { gitCommand } from './project-scope.mjs'
+import { gitCommand, runOutput } from './project-scope.mjs'
 import { rotateAppend } from './hub.mjs'
 import { createStore } from './store.mjs'
 import { grantsFor, applyTyped, sessionsNamed } from './grants-local.mjs'
@@ -38,20 +37,19 @@ const NAME_RECENT_MS = 14 * 86400_000
 const OLD_HUB_RETRY_MS = 10 * 60_000
 // A project the hub blocks for this device is asked for again after this long, in case it's unblocked.
 const BLOCKED_RETRY_MS = 10 * 60_000
+// A project whose origin git couldn't tell is asked about again after this long, this many times.
+const ORIGIN_RETRY_MS = 60_000, ORIGIN_TRIES = 5
 const LABEL = /^[A-Za-z0-9._-]{1,64}$/
 const NAME = /^(?!\.\.?$)[A-Za-z0-9._-]{1,64}$/
 
-export function originOf(projectRoot, { timeoutMs = 5000 } = {}) {
-  return new Promise(resolve => execFile(gitCommand(), ['-C', projectRoot, 'remote', 'get-url', 'origin'], { encoding: 'utf8', timeout: timeoutMs, windowsHide: true },
-    (error, stdout) => resolve(error ? null : normalizeOrigin(String(stdout).trim()))))
+// A project's git origin: null when git says it has none, undefined when that couldn't be told (a
+// folder that is gone, a git that timed out), which must never pass for "none".
+export async function originOf(projectRoot, { timeoutMs = 5000 } = {}) {
+  const { code, stdout, stderr } = await runOutput(gitCommand(), ['-C', projectRoot, 'remote', 'get-url', 'origin'], { timeoutMs, env: { ...process.env, LC_ALL: 'C' } })
+  return code === 0 ? normalizeOrigin(stdout.trim()) : code !== null && /no such remote|not a git repository \(/i.test(stderr) ? null : undefined
 }
 
-// A project's git origin for the name list: null when git says it has none, undefined when that
-// couldn't be told (a folder that is gone, a git that timed out), which the hub treats with care.
-const knownOrigin = projectRoot => new Promise(resolve => execFile(gitCommand(), ['-C', projectRoot, 'remote', 'get-url', 'origin'], { encoding: 'utf8', timeout: 5000, windowsHide: true, env: { ...process.env, LC_ALL: 'C' } },
-  (error, stdout, stderr) => resolve(!error ? normalizeOrigin(String(stdout).trim()) : /no such remote|not a git repository \(/i.test(String(stderr)) ? null : undefined)))
-
-export function createSync({ stateRoot, chatRoot, now = Date.now, retryMs = 30_000, drainWaitS = DRAIN_WAIT_S, blockedRetryMs = BLOCKED_RETRY_MS, log = () => {} }) {
+export function createSync({ stateRoot, chatRoot, now = Date.now, retryMs = 30_000, drainWaitS = DRAIN_WAIT_S, blockedRetryMs = BLOCKED_RETRY_MS, originRetryMs = ORIGIN_RETRY_MS, log = () => {} }) {
   const dir = syncDir(stateRoot)
   ensureDirectory(dir)
   const files = { cursor: path.join(dir, 'cursor.json'), projects: path.join(dir, 'projects.json'), outbox: path.join(dir, 'outbox'), failed: path.join(dir, 'failed'), audit: path.join(dir, 'audit.log'), lock: path.join(dir, 'sync.lock') }
@@ -73,6 +71,7 @@ export function createSync({ stateRoot, chatRoot, now = Date.now, retryMs = 30_0
     let override = null
     try { override = readJson(files.projects, {})[projectRoot] ?? null } catch {}
     const key = override && validProject(override) ? override : await originOf(projectRoot)
+    if (key === undefined) return undefined     // not told is not "none", so it isn't kept
     keys.set(projectRoot, key && validProject(key) ? key : null)
     return keys.get(projectRoot)
   }
@@ -238,7 +237,7 @@ export function createSync({ stateRoot, chatRoot, now = Date.now, retryMs = 30_0
     await Promise.all(unknown.map(async root => {
       let override = null
       try { override = readJson(files.projects, {})[root] ?? null } catch {}
-      const origin = override && validProject(override) ? override : await knownOrigin(root)
+      const origin = override && validProject(override) ? override : await originOf(root)
       origins.set(root, { origin: origin && !validProject(origin) ? undefined : origin, at: now() })
     }))
     return unknown.length > 0
@@ -418,8 +417,9 @@ export function createSync({ stateRoot, chatRoot, now = Date.now, retryMs = 30_0
     get devices() { return devices },
     projectKey,
     // A tab of this project connected: follow its shared rooms from now on.
-    async addProject(projectRoot, store) {
+    async addProject(projectRoot, store, tries = ORIGIN_TRIES) {
       const key = await projectKey(projectRoot)
+      if (key === undefined && tries > 1 && !stopped) setTimeout(() => { if (!stopped) this.addProject(projectRoot, store, tries - 1).catch(() => {}) }, originRetryMs).unref()
       if (!key) return null
       if (!projects.has(key)) { projects.set(key, { store: store ?? createStore({ root: chatRoot, projectRoot, stateRoot }), subscribed: false }); abort?.abort(); wakeLoop?.() }
       return key
