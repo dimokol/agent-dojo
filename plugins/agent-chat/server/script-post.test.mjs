@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { createStore } from './store.mjs'
 import { run } from './chat-cli.mjs'
+import { recordHandoffs } from './handoffs.mjs'
 
 // chat-cli post: direct mail from a script (slots wakes the next lane, 2026-12-16). Fixture names only.
 function fixture(t) {
@@ -89,4 +90,15 @@ test('post refuses a sender name a session holds or held, and rings only the rec
   assert.deepEqual(result.delivery, [{ agent: 'Lane', state: 'rung' }])
   // The script's own name stays usable after its first post.
   JSON.parse(await f.cli([...base, '--to', 'Lane', '--message', 'fixture again']))
+})
+
+test('post refuses a sender name known only from a handoff record, in any case', async t => {
+  const f = fixture(t)
+  f.store.createRoom({ room: 'room', title: 'Room' })
+  f.store.join({ room: 'room', agent: 'Lane', session: { id: 'lane', runtime: 'manual' } })
+  // Records are keyed lowercased; the name was never a member here.
+  recordHandoffs(f.env.AGENT_CHAT_STATE_ROOT, [{ project: 'one', name: 'GoneLane', to: null, by: [] }])
+  for (const from of ['GoneLane', 'GONELANE', 'gonelane']) {
+    await assert.rejects(f.cli(['post', '--project', 'one', '--room', 'room', '--from', from, '--to', 'Lane', '--message', 'x']), /participant's name/)
+  }
 })
