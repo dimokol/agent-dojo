@@ -5,7 +5,7 @@ import path from 'node:path'
 import { spawn, spawnSync, execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import net from 'node:net'
-import { parseHello, HELLO_ENV, startDaemon } from './daemon.mjs'
+import { parseHello, HELLO_ENV, startDaemon, confirmPeer } from './daemon.mjs'
 import { socketOnly } from './test-platform.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
@@ -24,6 +24,31 @@ test('hello: accepts the bridge fields and only the listed environment keys', ()
     JSON.stringify({ v: 1, pid: 5, ppid: 4, cwd: '/tmp', env: { CLAUDE_CONFIG_DIR: 7 } }),
   ]) assert.equal(parseHello(bad), null, bad)
   assert.ok(!HELLO_ENV.includes('CLAUDE_CODE_MESSAGING_TOKEN'))
+})
+
+// A mass tab restart keeps the daemon busy for seconds. A ps check that finished while the daemon
+// was blocked must still be read, not taken as an empty answer that refuses a real bridge.
+test('identity check: a daemon blocked past the ps deadline still confirms a real process', async () => {
+  const pending = confirmPeer({ pid: process.pid, ppid: process.ppid })
+  const end = Date.now() + 2500
+  while (Date.now() < end) {}
+  assert.equal(await pending, true)
+  assert.equal(await confirmPeer({ pid: process.pid, ppid: process.ppid + 1 }), false)
+})
+
+// Out of file descriptors, spawn returns a child without a stdout and reports the failure later. A
+// throw here would take the daemon, and with it every tab, down.
+test('identity check: one that cannot start proves nothing and throws nothing', { skip: process.platform === 'win32' && 'POSIX descriptors' }, () => {
+  const script = `
+    import fs from 'node:fs'
+    import { confirmPeer } from ${JSON.stringify(new URL('./daemon.mjs', import.meta.url).href)}
+    const held = []
+    try { for (;;) held.push(fs.openSync('/dev/null')) } catch {}
+    const answer = confirmPeer({ pid: process.pid, ppid: process.ppid })
+    answer.then(value => { for (const fd of held) fs.closeSync(fd); console.log('answer', value) })
+  `
+  const run = spawnSync('/bin/sh', ['-c', 'ulimit -n 64; exec "$0" --input-type=module -e "$1"', process.execPath, script], { encoding: 'utf8', timeout: 20_000 })
+  assert.equal(run.stdout.trim(), 'answer true', run.stderr.slice(0, 600))
 })
 
 // Unix socket paths are limited to 104 bytes on macOS, so the fixture lives under /tmp.

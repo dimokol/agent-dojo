@@ -18,7 +18,7 @@ import net from 'node:net'
 import path from 'node:path'
 import readline from 'node:readline'
 import { EventEmitter } from 'node:events'
-import { execFile } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 import { openDaemonConnection, serveConnection, startupErrorText } from './server.mjs'
@@ -52,21 +52,35 @@ export function parseHello(line) {
 
 // The bridge names its own PID and parent. ps confirms both when it can answer; a ps that can't run
 // (a busy machine) proves nothing either way, and the native checks still verify the parent later.
-function confirmPeer({ pid, ppid }) {
-  if (WINDOWS) return new Promise(resolve => {
-    execFile(WIN_HELPER, ['ps', String(pid)], { encoding: 'utf8', timeout: 2000, windowsHide: true }, (error, stdout) => {
-      if (error) return resolve(true)
-      let row = null
-      try { row = JSON.parse(String(stdout).trim().split('\n')[0] || 'null') } catch {}
-      resolve(!!row && row.pid === pid && row.mine === true && row.ppid === ppid)
-    })
-  })
+export async function confirmPeer({ pid, ppid }) {
+  if (WINDOWS) {
+    const { code, stdout } = await checkOutput(WIN_HELPER, ['ps', String(pid)], { windowsHide: true })
+    if (code !== 0) return true
+    let row = null
+    try { row = JSON.parse(stdout.trim().split('\n')[0] || 'null') } catch {}
+    return !!row && row.pid === pid && row.mine === true && row.ppid === ppid
+  }
+  const { code, stdout } = await checkOutput('/bin/ps', ['-p', String(pid), '-o', 'uid=', '-o', 'ppid='], { env: { ...process.env, LC_ALL: 'C' } })
+  if (code !== 0 && !(code === 1 && !stdout.trim())) return true
+  const match = /^\s*(\d+)\s+(\d+)\s*$/.exec(stdout)
+  return !!match && Number(match[1]) === process.getuid() && Number(match[2]) === ppid
+}
+
+// Runs a ps check and reads all of its output; code is null when it couldn't run or was still running
+// after 2 s and got killed. Not execFile's timeout: when the daemon is blocked past the deadline (a
+// mass tab restart), that timeout destroys stdout before it sees the exit, then reports a clean exit
+// with no output, which read as a mismatch and refused real bridges.
+function checkOutput(file, args, options) {
   return new Promise(resolve => {
-    execFile('/bin/ps', ['-p', String(pid), '-o', 'uid=', '-o', 'ppid='], { encoding: 'utf8', timeout: 2000, env: { ...process.env, LC_ALL: 'C' } }, (error, stdout) => {
-      if (error && !(error.code === 1 && !String(stdout).trim())) return resolve(true)
-      const match = /^\s*(\d+)\s+(\d+)\s*$/.exec(String(stdout))
-      resolve(!!match && Number(match[1]) === process.getuid() && Number(match[2]) === ppid)
-    })
+    let child
+    try { child = spawn(file, args, { ...options, stdio: ['ignore', 'pipe', 'ignore'] }) } catch { return resolve({ code: null, stdout: '' }) }
+    let stdout = ''
+    const timer = setTimeout(() => child.kill(), 2000)
+    // First: a spawn that fails for want of file descriptors leaves no stdout and reports here later.
+    child.on('error', () => { clearTimeout(timer); resolve({ code: null, stdout: '' }) })
+    child.stdout?.setEncoding('utf8')
+    child.stdout?.on('data', chunk => { stdout += chunk })
+    child.on('close', (code, signal) => { clearTimeout(timer); resolve({ code: signal ? null : code, stdout }) })
   })
 }
 
