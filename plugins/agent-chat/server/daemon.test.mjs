@@ -36,6 +36,21 @@ test('identity check: a daemon blocked past the ps deadline still confirms a rea
   assert.equal(await confirmPeer({ pid: process.pid, ppid: process.ppid + 1 }), false)
 })
 
+// Out of file descriptors, spawn returns a child without a stdout and reports the failure later. A
+// throw here would take the daemon, and with it every tab, down.
+test('identity check: one that cannot start proves nothing and throws nothing', { skip: process.platform === 'win32' && 'POSIX descriptors' }, () => {
+  const script = `
+    import fs from 'node:fs'
+    import { confirmPeer } from ${JSON.stringify(new URL('./daemon.mjs', import.meta.url).href)}
+    const held = []
+    try { for (;;) held.push(fs.openSync('/dev/null')) } catch {}
+    const answer = confirmPeer({ pid: process.pid, ppid: process.ppid })
+    answer.then(value => { for (const fd of held) fs.closeSync(fd); console.log('answer', value) })
+  `
+  const run = spawnSync('/bin/sh', ['-c', 'ulimit -n 64; exec "$0" --input-type=module -e "$1"', process.execPath, script], { encoding: 'utf8', timeout: 20_000 })
+  assert.equal(run.stdout.trim(), 'answer true', run.stderr.slice(0, 600))
+})
+
 // Unix socket paths are limited to 104 bytes on macOS, so the fixture lives under /tmp.
 function fixture() {
   const root = fs.mkdtempSync('/tmp/acd-')

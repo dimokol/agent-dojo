@@ -74,10 +74,11 @@ function checkOutput(file, args, options) {
     let child
     try { child = spawn(file, args, { ...options, stdio: ['ignore', 'pipe', 'ignore'] }) } catch { return resolve({ code: null, stdout: '' }) }
     let stdout = ''
-    child.stdout.setEncoding('utf8')
-    child.stdout.on('data', chunk => { stdout += chunk })
     const timer = setTimeout(() => child.kill(), 2000)
+    // First: a spawn that fails for want of file descriptors leaves no stdout and reports here later.
     child.on('error', () => { clearTimeout(timer); resolve({ code: null, stdout: '' }) })
+    child.stdout?.setEncoding('utf8')
+    child.stdout?.on('data', chunk => { stdout += chunk })
     child.on('close', (code, signal) => { clearTimeout(timer); resolve({ code: signal ? null : code, stdout }) })
   })
 }
