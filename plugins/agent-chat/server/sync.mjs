@@ -39,6 +39,8 @@ const OLD_HUB_RETRY_MS = 10 * 60_000
 const BLOCKED_RETRY_MS = 10 * 60_000
 // A project whose origin git couldn't tell is asked about again after this long, this many times.
 const ORIGIN_RETRY_MS = 60_000, ORIGIN_TRIES = 5
+// Each project's origin for the name list is asked for again after this long.
+const ORIGIN_CHECK_MS = 60_000
 const LABEL = /^[A-Za-z0-9._-]{1,64}$/
 const NAME = /^(?!\.\.?$)[A-Za-z0-9._-]{1,64}$/
 
@@ -49,7 +51,7 @@ export async function originOf(projectRoot, { timeoutMs = 5000 } = {}) {
   return code === 0 ? normalizeOrigin(stdout.trim()) : code !== null && /no such remote|not a git repository \(/i.test(stderr) ? null : undefined
 }
 
-export function createSync({ stateRoot, chatRoot, now = Date.now, retryMs = 30_000, drainWaitS = DRAIN_WAIT_S, blockedRetryMs = BLOCKED_RETRY_MS, originRetryMs = ORIGIN_RETRY_MS, log = () => {} }) {
+export function createSync({ stateRoot, chatRoot, now = Date.now, retryMs = 30_000, drainWaitS = DRAIN_WAIT_S, blockedRetryMs = BLOCKED_RETRY_MS, originRetryMs = ORIGIN_RETRY_MS, originCheckMs = ORIGIN_CHECK_MS, log = () => {} }) {
   const dir = syncDir(stateRoot)
   ensureDirectory(dir)
   const files = { cursor: path.join(dir, 'cursor.json'), projects: path.join(dir, 'projects.json'), outbox: path.join(dir, 'outbox'), failed: path.join(dir, 'failed'), audit: path.join(dir, 'audit.log'), lock: path.join(dir, 'sync.lock') }
@@ -71,9 +73,9 @@ export function createSync({ stateRoot, chatRoot, now = Date.now, retryMs = 30_0
     let override = null
     try { override = readJson(files.projects, {})[projectRoot] ?? null } catch {}
     const key = override && validProject(override) ? override : await originOf(projectRoot)
-    if (key === undefined) return undefined     // not told is not "none", so it isn't kept
-    keys.set(projectRoot, key && validProject(key) ? key : null)
-    return keys.get(projectRoot)
+    if (!key || !validProject(key)) return key === undefined ? undefined : null   // kept only once there is one: an origin can be added later
+    keys.set(projectRoot, key)
+    return key
   }
   const storeFor = project => projects.get(project)?.store ?? null
 
@@ -231,9 +233,11 @@ export function createSync({ stateRoot, chatRoot, now = Date.now, retryMs = 30_0
     if (!projectStores.has(p.project)) projectStores.set(p.project, createStore({ root: chatRoot, projectRoot: p.projectRoot, stateRoot }))
     return projectStores.get(p.project)
   }
-  const origins = new Map()      // project folder -> { origin, at }; one that couldn't be told is asked again
+  const origins = new Map()      // project folder -> { origin, at }
   const learnOrigins = async roots => {
-    const unknown = roots.filter(root => !origins.has(root) || (origins.get(root).origin === undefined && now() - origins.get(root).at > OLD_HUB_RETRY_MS))
+    // Every answer is asked again in time: an origin added or changed later must reach the hub, since
+    // a block covers only the origin a name is sent with.
+    const unknown = roots.filter(root => !origins.has(root) || now() - origins.get(root).at > originCheckMs)
     await Promise.all(unknown.map(async root => {
       let override = null
       try { override = readJson(files.projects, {})[root] ?? null } catch {}

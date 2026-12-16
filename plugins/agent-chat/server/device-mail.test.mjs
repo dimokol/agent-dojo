@@ -50,7 +50,7 @@ async function world(t, { drainWaitS = 1 } = {}) {
     const stateRoot = path.join(dir, 'state'), chatRoot = path.join(dir, 'chats')
     fs.mkdirSync(stateRoot, { mode: 0o700 })
     await pair(stateRoot, createInvite(hubDir, { address: `127.0.0.1:${hub.port}` }), { name })
-    const sync = createSync({ stateRoot, chatRoot, drainWaitS, retryMs: 100, blockedRetryMs: 1000 })
+    const sync = createSync({ stateRoot, chatRoot, drainWaitS, retryMs: 100, blockedRetryMs: 1000, originCheckMs: 300 })
     engines.push(sync); sync.start()
     const transport = []
     const adapters = { async deliver(input) { transport.push({ agent: input.agent, texts: input.messages.map(m => m.message) }); return { status: 'accepted', attempted: true, detail: 'scripted' } } }
@@ -498,6 +498,21 @@ test("the sender's own project given: the name's session in the other device's c
   await until(() => pc.desk.store.history({ room: 'work' }).length === 2, 'both filed')
   assert.equal((await post('Local', 'desk')).device, undefined, 'a name here stays here')
   assert.equal((await post('Nobody', 'desk')).delivery[0].reason, 'not_yet_in_project')
+})
+
+// A project first seen without an origin and given one later: kept as "none", its names stayed
+// visible to a device blocked from that origin until the daemon restarted.
+test('a project given a git origin later sends it, and can share rooms', { timeout: 30_000 }, async t => {
+  const { hubDir, devices: { mac } } = await world(t)
+  const later = mac.addProject('later')
+  await join(later, 'Quiet', 'corner')
+  const id = loadDevice(mac.stateRoot).id, file = path.join(hubDir, 'names.json')
+  const row = () => { try { return JSON.parse(fs.readFileSync(file, 'utf8'))[id]?.names?.find(r => r.alias === 'Quiet') } catch {} }
+  await until(() => row()?.origin === null, 'Quiet on the hub with no origin')
+  assert.equal(await mac.sync.projectKey(later.store.projectRoot), null)
+  git(later.store.projectRoot, 'init', '-q'); git(later.store.projectRoot, 'remote', 'add', 'origin', 'https://github.com/dimokol/secret')
+  await until(() => row()?.origin === 'github.com/dimokol/secret', 'the new origin on the hub')
+  assert.equal(await mac.sync.projectKey(later.store.projectRoot), 'github.com/dimokol/secret')
 })
 
 test('a hub restart gets every device to send its names again', { timeout: 30_000 }, async t => {
