@@ -13,7 +13,9 @@ import { unopenedSnapshot, unopenedDir as defaultUnopenedDir, resumeRequestsDir,
 // the next waiting lane). Same store, same controller and adapters as the MCP post, so delivery, ring
 // caps and held mail behave the same. Kept narrow on purpose:
 // - direct mail only, so a script can never wake a whole room;
-// - the room must exist, the sender is not a member and never joins;
+// - the room must exist; the sender is not a member, never joins, and may not use a name a session
+//   holds or held in the project (so it can't speak as a lane or a person);
+// - it rings only the recipient, never the rest of the room;
 // - a name that handed off is followed to its successor (a script can't reread a refusal and retry),
 //   a name that closed with no successor is refused.
 // Returns { message_id, to, delivery[, note] }. Throws with .usage for bad input.
@@ -32,6 +34,11 @@ export async function scriptPost({ root, stateRoot, env = process.env, project, 
     unopened: () => unopenedSnapshot({ dir: env.AGENT_CHAT_UNOPENED_DIR || defaultUnopenedDir() }),
     requestResume: session => requestResume(session, { dir: env.AGENT_CHAT_RESUME_REQUESTS_DIR || resumeRequestsDir() }) })
   if (!store.listRooms().some(row => row.room === room && !row.damaged)) throw new Error(`room ${room} does not exist in ${project}. Nothing was sent.`)
+  // A script must not speak as a lane or a person: a --from that a session holds or held here is refused.
+  const lower = from.toLowerCase()
+  if (store.ownerName(from) || store.memberships().some(member => member.agent.toLowerCase() === lower) ||
+      Object.hasOwn(readHandoffs(stateRoot).projects[store.project] ?? {}, lower))
+    throw new Error(`${from} is a participant's name in ${project}; a script posts under a name of its own. Nothing was sent.`)
   let target = to, note
   if (!store.sharedRoom(room)) {
     const records = readHandoffs(stateRoot).projects[store.project]
@@ -47,7 +54,7 @@ export async function scriptPost({ root, stateRoot, env = process.env, project, 
     wake: wakeMode(env), wakeDir: defaultWakeDir(env) })
   let delivery
   try {
-    delivery = (await createController({ store, adapters: ring }).dispatch(room))
+    delivery = (await createController({ store, adapters: ring }).dispatch(room, { only: store.ownerName(target) ?? target }))
       .filter(row => row.agent?.toLowerCase() === (store.ownerName(target) ?? target).toLowerCase())
       .map(({ agent, state, reason }) => ({ agent, state, ...(reason ? { reason } : {}) }))
   } catch { delivery = [{ agent: target, state: 'held', reason: 'not_run' }] }

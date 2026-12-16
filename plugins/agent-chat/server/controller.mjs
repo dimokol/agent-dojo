@@ -19,13 +19,15 @@ function view(outcome) {
 // check can't be cancelled and takes up to 3 s, so the grace covers it.
 export function createController({ store, adapters, dispatchTimeoutMs = 20_000, cancelGraceMs = 5_000 }) {
   return {
-    async dispatch(room) {
+    // only: ring just this member (a script's direct mail must not ring the rest of the room).
+    async dispatch(room, { only } = {}) {
+      const skip = member => only !== undefined && member.agent.toLowerCase() !== String(only).toLowerCase()
       const results = []
       // Only an already registered logical Codex session can be rearmed. This
       // also repairs records closed by an older MCP-process liveness check on
       // an ordinary later post, without an MCP reconnect or model rejoin.
       if (adapters.alive) for (const member of store.memberships()) {
-        if (member.room !== room || member.joined || member.left_reason !== 'session_closed' || member.session.runtime !== 'codex' || !Object.values(member.deliveries).some(receipt=>receipt.status==='pending')) continue
+        if (member.room !== room || skip(member) || member.joined || member.left_reason !== 'session_closed' || member.session.runtime !== 'codex' || !Object.values(member.deliveries).some(receipt=>receipt.status==='pending')) continue
         try {
           if (await adapters.alive(member.session, store.projectRoot)) {
             const { serverPid, serverStart, ...session } = member.session
@@ -33,7 +35,7 @@ export function createController({ store, adapters, dispatchTimeoutMs = 20_000, 
           }
         } catch { /* Unknown presence retains mail without granting a new owner. */ }
       }
-      await Promise.all(store.members({ room }).map(async member => {
+      await Promise.all(store.members({ room }).filter(member => !skip(member)).map(async member => {
         const identity = { room, agent: member.agent, sessionId: member.session.id, participantId:member.participant_id }
         const inbox = store.pending(identity)
         const pending = inbox.filter(message => message.delivery.status === 'pending' && wakes(message))

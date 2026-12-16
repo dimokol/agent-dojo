@@ -73,3 +73,20 @@ test('post follows a handoff to the successor and refuses a name that closed for
   f.store.deactivateSession('next')
   await assert.rejects(f.cli([...base, '--to', 'Next', '--message', 'fixture']), /Next closed itself on .* with no successor/)
 })
+
+test('post refuses a sender name a session holds or held, and rings only the recipient', async t => {
+  const f = fixture(t)
+  f.store.createRoom({ room: 'room', title: 'Room' })
+  f.store.join({ room: 'room', agent: 'Lane', session: { id: 'lane', runtime: 'manual' } })
+  f.store.join({ room: 'room', agent: 'Other', session: { id: 'other', runtime: 'manual' } })
+  for (const from of ['Other', 'other', 'Lane']) {
+    await assert.rejects(f.cli(['post', '--project', 'one', '--room', 'room', '--from', from, '--to', 'Lane', '--message', 'x']), /participant's name/)
+  }
+  // Other has mail waiting from a peer; the script's post to Lane must not ring Other too.
+  f.store.post({ room: 'room', from: 'Lane', to: 'Other', message: 'fixture waiting' })
+  const result = JSON.parse(await f.cli([...base, '--to', 'Lane', '--message', 'fixture']))
+  assert.deepEqual(f.rung.map(r => r.agent), ['Lane'])
+  assert.deepEqual(result.delivery, [{ agent: 'Lane', state: 'rung' }])
+  // The script's own name stays usable after its first post.
+  JSON.parse(await f.cli([...base, '--to', 'Lane', '--message', 'fixture again']))
+})
