@@ -15,13 +15,13 @@ const failures = {
   timeout: () => Object.assign(new Error('This operation was aborted'), { name: 'AbortError' }),
   unreachable: () => new HubError('hub unreachable: ECONNREFUSED', { unreachable: true }),
 }
-function fixture(t, failure) {
+function fixture(t, failure, { project } = { project: 'example.com/owner/repo' }) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agent-chat-hub-down-join-')))
   const stateRoot = path.join(dir, 'state'), profile = path.join(dir, 'profile')
   fs.mkdirSync(stateRoot, { mode: 0o700 }); fs.mkdirSync(profile, { mode: 0o700 })
   const store = createStore({ root: path.join(dir, 'chats'), projectRoot: dir, stateRoot })
   store.adoptSharedRoom({ room: 'sound-and-physics', title: 'sound-and-physics', project: 'example.com/owner/repo' })
-  const sync = { addProject: async () => 'example.com/owner/repo', reserve: async () => { throw failure() }, hubDown: true,
+  const sync = { addProject: async () => project, reserve: async () => { throw failure() }, hubDown: true,
     outlook: () => ({ state: 'queued', detail: "in this machine's outbox until the hub is reachable" }) }
   const self = processIdentity(process.pid)
   const session = { runtime: 'claude', id: LAUNCH, profileHome: profile, clientPid: self.pid, clientStart: self.start, serverPid: self.pid, serverStart: self.start }
@@ -55,4 +55,10 @@ test('hub refusing for another reason: the join is undone and the error says not
   const f = fixture(t, () => new HubError('hub refused (500)', { status: 500 }))
   await assert.rejects(f.service.call('post', { room: 'sound-and-physics', from: 'NightRunners', message: 'hello', fyi: true }), /Nothing was joined, sent or queued for this shared room; retry once the hub is back\. Local rooms still work\./)
   assert.deepEqual(f.outbox(), [])
+})
+
+test('a join says whether git found no origin or could not tell', async t => {
+  const join = project => fixture(t, failures.unreachable, { project }).service.call('post', { room: 'sound-and-physics', from: 'NightRunners', message: 'hello', fyi: true })
+  await assert.rejects(join(null), /This project has no git origin/)
+  await assert.rejects(join(undefined), error => /git didn't say in time.*Try again/.test(error.message) && !/has no git origin/.test(error.message))
 })

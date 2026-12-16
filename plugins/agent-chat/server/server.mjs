@@ -112,6 +112,7 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
     const sync = currentSync()
     if (!sync) throw sharedError('Shared rooms need this machine paired with an agent-chat hub (node device.mjs pair <invite code>) and the agent-chat daemon.')
     const project = await sync.addProject(store.projectRoot, store)
+    if (project === undefined) throw sharedError("Shared rooms need this project's git origin, and git didn't say in time (a busy machine, or a folder that is gone). Try again in a moment. Local rooms still work.")
     if (!project) throw sharedError("This project has no git origin (or projects.json override), so its rooms can't be shared across devices.")
     return project
   }

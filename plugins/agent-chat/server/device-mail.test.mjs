@@ -507,6 +507,8 @@ test('a hub restart gets every device to send its names again', { timeout: 30_00
   const rows = () => { try { return JSON.parse(fs.readFileSync(file, 'utf8'))[id]?.names ?? [] } catch { return [] } }
   await until(() => rows().some(row => row.alias === 'Lead'), 'names on the hub')
   await hub.running.close()
+  // A restart that falls between two of the device's requests goes unnoticed, so wait until it has seen this one.
+  await until(() => mac.sync.hubDown, 'the mac noticing the hub is gone')
   // As an older hub stored them: without the origins.
   const names = JSON.parse(fs.readFileSync(file, 'utf8'))
   for (const row of names[id].names) delete row.origin

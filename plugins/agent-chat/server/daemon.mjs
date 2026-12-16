@@ -18,9 +18,9 @@ import net from 'node:net'
 import path from 'node:path'
 import readline from 'node:readline'
 import { EventEmitter } from 'node:events'
-import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
+import { runOutput } from './project-scope.mjs'
 import { openDaemonConnection, serveConnection, startupErrorText } from './server.mjs'
 import { adoptProcess, releaseProcess } from './native-session.mjs'
 import { hasModeBits, ownedByMe, WINDOWS, WIN_HELPER, windowsFolderPrivate } from './platform.mjs'
@@ -54,34 +54,16 @@ export function parseHello(line) {
 // (a busy machine) proves nothing either way, and the native checks still verify the parent later.
 export async function confirmPeer({ pid, ppid }) {
   if (WINDOWS) {
-    const { code, stdout } = await checkOutput(WIN_HELPER, ['ps', String(pid)], { windowsHide: true })
+    const { code, stdout } = await runOutput(WIN_HELPER, ['ps', String(pid)])
     if (code !== 0) return true
     let row = null
     try { row = JSON.parse(stdout.trim().split('\n')[0] || 'null') } catch {}
     return !!row && row.pid === pid && row.mine === true && row.ppid === ppid
   }
-  const { code, stdout } = await checkOutput('/bin/ps', ['-p', String(pid), '-o', 'uid=', '-o', 'ppid='], { env: { ...process.env, LC_ALL: 'C' } })
+  const { code, stdout } = await runOutput('/bin/ps', ['-p', String(pid), '-o', 'uid=', '-o', 'ppid='], { env: { ...process.env, LC_ALL: 'C' } })
   if (code !== 0 && !(code === 1 && !stdout.trim())) return true
   const match = /^\s*(\d+)\s+(\d+)\s*$/.exec(stdout)
   return !!match && Number(match[1]) === process.getuid() && Number(match[2]) === ppid
-}
-
-// Runs a ps check and reads all of its output; code is null when it couldn't run or was still running
-// after 2 s and got killed. Not execFile's timeout: when the daemon is blocked past the deadline (a
-// mass tab restart), that timeout destroys stdout before it sees the exit, then reports a clean exit
-// with no output, which read as a mismatch and refused real bridges.
-function checkOutput(file, args, options) {
-  return new Promise(resolve => {
-    let child
-    try { child = spawn(file, args, { ...options, stdio: ['ignore', 'pipe', 'ignore'] }) } catch { return resolve({ code: null, stdout: '' }) }
-    let stdout = ''
-    const timer = setTimeout(() => child.kill(), 2000)
-    // First: a spawn that fails for want of file descriptors leaves no stdout and reports here later.
-    child.on('error', () => { clearTimeout(timer); resolve({ code: null, stdout: '' }) })
-    child.stdout?.setEncoding('utf8')
-    child.stdout?.on('data', chunk => { stdout += chunk })
-    child.on('close', (code, signal) => { clearTimeout(timer); resolve({ code: signal ? null : code, stdout }) })
-  })
 }
 
 function privateFolder(directory) {
