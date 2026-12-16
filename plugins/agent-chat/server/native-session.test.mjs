@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
-import { inferNativeSession, processIdentities, processIdentity, isProcessLive, trustedClaudeCommand } from './native-session.mjs'
+import { inferNativeSession, processIdentities, processIdentity, isProcessLive, trustedClaudeCommand, runningClaudeVersion } from './native-session.mjs'
 import { psOnly, WIN } from './test-platform.mjs'
 
 const ID = '12345678-1234-1234-1234-123456789abc'
@@ -111,6 +111,73 @@ test('trusted Claude command policy accepts owned installation paths and refuses
   assert.equal(trustedClaudeCommand(path.join(os.homedir(), '.local/share/claude/versions/missing')), false)
 })
 
+
+// Claude 2.1.347 on macOS moved each version into versions/bundles/<x.y.z>@<hex>.<hex>/claude.app,
+// with versions/<x.y.z> and ~/.local/bin/claude as links to it. Every 2.1.347 tab read as not
+// native until the trust check accepted that layout (15 Dec 2026).
+test('trusted Claude command accepts the plain and bundle installs and refuses lookalikes', { skip: WIN }, t => {
+  const home = fixture(t)
+  const versions = path.join(home, '.local/share/claude/versions')
+  const bin = path.join(home, '.local/bin')
+  fs.mkdirSync(bin, { recursive: true }); fs.mkdirSync(versions, { recursive: true })
+  for (const folder of [home, path.join(home, '.local'), path.join(home, '.local/share'), path.join(home, '.local/share/claude'), versions]) fs.chmodSync(folder, 0o755)
+  const executable = file => { fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o755 }); fs.writeFileSync(file, '#!/bin/sh\n', { mode: 0o755 }); return file }
+  const plain = executable(path.join(versions, '2.1.346'))
+  const bundle = name => path.join(versions, 'bundles', name, 'claude.app/Contents/MacOS/claude')
+  const current = executable(bundle('2.1.347@868551ef31b5.cda1ee4c'))
+  fs.chmodSync(path.join(versions, 'bundles'), 0o700)
+  fs.symlinkSync(current, path.join(versions, '2.1.347'))
+  fs.symlinkSync(path.join(versions, '2.1.347'), path.join(bin, 'claude'))
+
+  for (const accepted of [plain, current, path.join(versions, '2.1.347'), path.join(bin, 'claude')]) assert.equal(trustedClaudeCommand(accepted, home), true, accepted)
+  assert.equal(runningClaudeVersion(plain, home), '2.1.346')
+  assert.equal(runningClaudeVersion(current, home), '2.1.347')
+
+  const lookalikes = [
+    executable(bundle('2.1.347@XYZ.cda1ee4c')),
+    executable(bundle('2.1.347@868551ef31b5')),
+    executable(bundle('2.1.347')),
+    executable(bundle('latest@868551ef31b5.cda1ee4c')),
+    executable(path.join(versions, 'bundles/2.1.348@aa.bb/claude.app/Contents/MacOS/node')),
+    executable(path.join(versions, 'bundles/2.1.348@aa.bb/claude.app/Contents/Resources/claude')),
+    executable(path.join(versions, 'bundles/2.1.348@aa.bb/claude.app/Contents/MacOS/claude/claude')),
+    executable(path.join(versions, 'bundles/nested/2.1.348@aa.bb/claude.app/Contents/MacOS/claude')),
+    executable(path.join(versions, 'other/2.1.348@aa.bb/claude.app/Contents/MacOS/claude')),
+    executable(path.join(home, 'bundles/2.1.348@aa.bb/claude.app/Contents/MacOS/claude')),
+    versions + '/bundles/2.1.347@868551ef31b5.cda1ee4c/claude.app/Contents/MacOS/../MacOS/claude',
+  ]
+  for (const refused of lookalikes) {
+    assert.equal(trustedClaudeCommand(refused, home), false, refused)
+    assert.equal(runningClaudeVersion(refused, home), undefined, refused)
+  }
+
+  // A version link that leaves the install is refused even though its name looks right.
+  const outside = executable(path.join(home, 'elsewhere/claude.app/Contents/MacOS/claude'))
+  fs.symlinkSync(outside, path.join(versions, '2.1.349'))
+  assert.equal(trustedClaudeCommand(path.join(versions, '2.1.349'), home), false)
+  // A bundle folder that is itself a link to a folder outside the install is refused.
+  fs.mkdirSync(path.join(home, 'elsewhere2/claude.app/Contents/MacOS'), { recursive: true })
+  executable(path.join(home, 'elsewhere2/claude.app/Contents/MacOS/claude'))
+  fs.symlinkSync(path.join(home, 'elsewhere2'), path.join(versions, 'bundles/2.1.350@aa.bb'))
+  assert.equal(trustedClaudeCommand(bundle('2.1.350@aa.bb'), home), false)
+
+  // Every folder along the bundle path keeps the owner and no group/other-write rule.
+  for (const folder of ['bundles', 'bundles/2.1.347@868551ef31b5.cda1ee4c', 'bundles/2.1.347@868551ef31b5.cda1ee4c/claude.app',
+    'bundles/2.1.347@868551ef31b5.cda1ee4c/claude.app/Contents', 'bundles/2.1.347@868551ef31b5.cda1ee4c/claude.app/Contents/MacOS']) {
+    const full = path.join(versions, folder), mode = fs.statSync(full).mode & 0o777
+    for (const bad of [mode | 0o020, mode | 0o002]) {
+      fs.chmodSync(full, bad)
+      assert.equal(trustedClaudeCommand(current, home), false, `${folder} ${bad.toString(8)}`)
+      assert.equal(trustedClaudeCommand(path.join(bin, 'claude'), home), false, `alias via ${folder}`)
+    }
+    fs.chmodSync(full, mode)
+    assert.equal(trustedClaudeCommand(current, home), true, folder)
+  }
+  fs.chmodSync(current, 0o775)
+  assert.equal(trustedClaudeCommand(current, home), false)
+  fs.chmodSync(current, 0o644)
+  assert.equal(trustedClaudeCommand(current, home), false)
+})
 
 test('batch snapshot deduplicates live PIDs, rejects dead PIDs before ps, and preserves birth stamps', psOnly, () => {
   const expected = processIdentity(process.pid)
