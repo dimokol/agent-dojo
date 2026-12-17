@@ -127,7 +127,8 @@ sample_darwin() {
 sample_swapouts() {
   _ll=${PRESSURE_LOADLOG:-${HOME:-}/Library/Logs/machine-load/$(date +%Y-%m-%d).jsonl}
   [ -r "$_ll" ] || return 0
-  _m=$(stat -f %m "$_ll" 2>/dev/null); isnum "$_m" || return 0
+  # GNU stat first (BSD stat refuses -c), then BSD: tests run the Darwin path on Linux too.
+  _m=$(stat -c %Y "$_ll" 2>/dev/null); isnum "$_m" || _m=$(stat -f %m "$_ll" 2>/dev/null); isnum "$_m" || return 0
   [ $(( $(date +%s) - _m )) -le 120 ] || return 0
   swo=$(tail -n 8 "$_ll" 2>/dev/null | awk -v r="$(cfg swapout_red 100)" '
     match($0, /"page":\[[^],]*,[0-9.]+/) { split(substr($0, RSTART, RLENGTH), a, ","); if (a[2] + 0 >= r + 0) c++ }
