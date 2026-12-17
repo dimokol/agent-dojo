@@ -22,7 +22,7 @@ A value that still reads as a literal `${...}` or is blank means unset.
 
 | Option | Plugin option | Env var for the scan | Default |
 |---|---|---|---|
-| `project_roots` | `${user_config.project_roots}` | `STORAGE_RECLAIM_PROJECT_ROOTS` | whichever of ~/Documents, ~/Projects, ~/code, ~/Developer, ~/src exist (Windows adds ~\source\repos) |
+| `project_roots` | `${user_config.project_roots}` | `STORAGE_RECLAIM_PROJECT_ROOTS` | whichever of ~/Documents, ~/Projects, ~/code, ~/Developer, ~/src exist (Windows adds ~\source\repos and top-level folders on the system drive that hold a git repo) |
 | `idle_days` | `${user_config.idle_days}` | `STORAGE_RECLAIM_IDLE_DAYS` | 7 |
 | `lock_dir` | `${user_config.lock_dir}` | `STORAGE_RECLAIM_LOCK_DIR` | empty, skip |
 | `worktree_suffix` | `${user_config.worktree_suffix}` | `STORAGE_RECLAIM_WORKTREE_SUFFIX` | empty, skip |
@@ -35,7 +35,7 @@ Without the plugin, read the same keys from a `## storage-reclaim config` block 
 Keep-lists live in `~/.config/storage-reclaim/` (copied from the templates here on the first run, so plugin updates don't wipe them):
 - `never-touch.txt`: paths no cleanup proposes. The Windows scan doesn't enter or read them either. When the user says "keep X" or "don't touch X", add a line.
 - `decisions.tsv`: what the user decided on past runs. `keep` and `user handles` hold an item until its recheck date. `ask` marks something another agent session owns (a build cache, a sandbox): put the session's name first in the note, then a colon. Its row stays out of rec and reads "ask <session> first". Append today's decisions at the end of every run.
-- `apps.tsv`: caches an app uses while it runs (Brave, Chrome, Firefox, VS Code, ...). While the app runs, the scan holds the folder and the re-check script refuses it. Add a line when a cache turns out to belong to a running app.
+- `apps.tsv`: caches an app uses while it runs (Brave, Chrome, Firefox, VS Code, ...). While the app runs, the scan holds the folder and the re-check script refuses it. Add a line when a cache turns out to belong to a running app: on macOS a `~/Library/Caches` name and the `.app`, on Windows a `%LOCALAPPDATA%` or `%APPDATA%` path and the `.exe`.
 
 ## 1. Scan
 
@@ -78,7 +78,8 @@ Only what the user approved. If the table is more than about an hour old, scan a
 - `ask` rows: send direct mail to the named session (agent-chat `post` with `to`; a broadcast doesn't wake it). Wait for it to confirm it isn't building or running from the path before you run the row.
 - Idle rows: no new commit, edit or agent session in the project since the scan.
 - Worktree rows: still clean (`git status --porcelain --ignored`), nothing unpushed, local-only files still identical to the main checkout.
-- If `git worktree remove` refuses, skip the row and say why. Never add `--force`.
+- If `git worktree remove` refuses, skip the row and say why. Never add `--force`: on Windows it followed a `node_modules` junction and emptied the main checkout's `node_modules` (2026-12-17).
+- Never delete through a link. A junction or symlink goes as a link (`rmdir` on the link itself on Windows, `rm` on the link on macOS), never with a recursive delete that can follow it into its target. The re-check scripts already do this.
 
 Then:
 - Run the command from the ACTIONS section at the end of the scan for each ID. Print each path with the size it freed.

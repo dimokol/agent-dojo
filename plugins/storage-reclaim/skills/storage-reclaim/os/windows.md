@@ -10,6 +10,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<this skill's folder>\scrip
 
 `-ExecutionPolicy Bypass` applies to that one process and changes no setting. If the user's policy is already `RemoteSigned` (`Get-ExecutionPolicy -List`), drop it. Set config as env vars in the same PowerShell call: `$env:STORAGE_RECLAIM_PROJECT_ROOTS = 'D:\code;C:\work'; powershell -NoProfile -File ...`.
 
+Project roots: without `project_roots`, the scan takes the usual folders in the home folder plus every top-level folder on the system drive that holds a git repo at most two levels down (`C:\code`, `C:\work\app`). Windows, program and user folders never count. Other drives aren't walked: QUICK WINS shows their free space, and a folder there becomes a root only when `project_roots` names it (`C:\code;D:\work`).
+
 Windows has no `lsof`. The scan sees a process in a project through its command line, its executable and its working directory, read for every process the user can open. It writes nothing but the keep-lists on the first run, and it never enters a never-touch folder, another account's profile or a sync folder.
 
 Besides projects and worktrees, it covers what refills a Windows disk without anyone noticing:
@@ -17,15 +19,17 @@ Besides projects and worktrees, it covers what refills a Windows disk without an
 - Electron `*-updater` folders, Nextcloud's old MSIs, crash dumps, Temp
 - package caches (npm, pip, uv, Yarn, pnpm, NuGet)
 - Playwright browsers
-- browser and Electron app caches, skipped while the app runs
+- browser and Electron app caches, held while the app runs (`apps.tsv` rows that name an `.exe`, and Electron apps by process name)
 - Windows Update and Intel driver downloads (R rows)
 
 SYSTEM SIDE shows each drive and whether drives share a physical disk, hibernation, the pagefile, Storage Sense, WSL and Docker disks, and the Recycle Bin. LEFTOVERS lists app folders that match no installed app, driver, service or running process, plus uninstall entries and font registrations whose files are gone. Nothing in either section gets an ID.
 
 ## Delete
 
-- Re-check in use: `Get-CimInstance Win32_Process | Where-Object CommandLine -like '*<project>*'`, and run the scan again if a dev server could have started. Windows locks open files, so a delete under a running process fails halfway. The check is what keeps a `node_modules` from ending up half deleted.
-- Folders go with `cmd /c rd /s /q "\\?\<path>"`, as the ACTIONS print them. Don't swap in `Remove-Item -Recurse`. Windows PowerShell 5.1 follows a junction into its target, and pnpm's `node_modules` is made of junctions into the store. `rd` removes the junction itself, and `\\?\` gets past the 260-character limit deep `node_modules` trees hit.
+- Re-check in use: the ACTIONS command for a delete row is `powershell -NoProfile -ExecutionPolicy Bypass -File '<skill>\scripts\recheck.ps1' -Rm '<path>' ...`. Run it as printed. It re-checks each path against every process's executable, working directory and command line (Win32_Process), running apps (`apps.tsv`, `.exe` rows), dev processes in the repo, never-touch, `.git` and `.env` files and folders that hold a git checkout, each through junctions to its real path too. It deletes only what passes and prints what each path freed, with free space before and after. Exit 1 means something was held: report the `HELD` and `PARTLY` lines. Windows locks open files, so a delete under a running process stops halfway; the check is what keeps a `node_modules` from ending up half deleted. Without `-Rm` it only reports.
+- Command lines of elevated processes and other accounts' processes are hidden from a normal shell. If a dev server could have started as admin, ask before deleting.
+- Never delete a folder through a junction. pnpm's `node_modules` is made of junctions, and Windows PowerShell 5.1's `Remove-Item -Recurse` follows them into their target. `recheck.ps1` removes every junction and symlink as a link and leaves its target alone. By hand, a junction goes with `cmd /c rmdir "<link>"` (no `/s`), never with a recursive delete.
+- Worktrees: `git worktree remove` also deletes the ignored folders in the worktree, and `git worktree remove --force` once followed a `node_modules` junction and emptied the main checkout's `node_modules` (2026-12-17). The ACTIONS line for a worktree that holds links therefore runs `recheck.ps1 -Rm` on those folders first and calls `git worktree remove` only when that passed. Never add `--force`.
 - R rows need an elevated PowerShell. Give the user the command to paste into one (Win + X, then Terminal (Admin) or Windows PowerShell (Admin)). An admin window opens in `C:\Windows\system32`; a prompt in their home folder means it isn't elevated, and the run will only half work.
 - Put anything longer than a line into a `.ps1` file and give the user one line to run it. Terminals wrap long lines on copy, and the paste fails to parse.
 - Measure free space per drive before and after: `Get-PSDrive -PSProvider FileSystem`.

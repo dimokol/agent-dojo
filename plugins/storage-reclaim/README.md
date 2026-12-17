@@ -29,7 +29,7 @@ rec = Q1 Q2 Q3 Q4 · 38.2 → ~49.5 GB free
 held: 3 in use 2.4 GB · 1 never-touch 0.5 GB · 1 app running 0.8 GB
 ```
 
-Reply `rec`, or the IDs you want. The agent deletes those through `recheck.sh`, which checks each path again right before it goes, then shows what each one freed and free space before and after. Details follow the table for anyone who wants them: worktrees, projects, what grew since the last run, the system side, and files that may be the only copy.
+Reply `rec`, or the IDs you want. The agent deletes those through `recheck.sh` (`recheck.ps1` on Windows), which checks each path again right before it goes, then shows what each one freed and free space before and after. Details follow the table for anyone who wants them: worktrees, projects, what grew since the last run, the system side, and files that may be the only copy.
 
 What keeps it safe:
 - **In use.** Anything a process has open or runs inside is held back, and so is a project a command line names (`python app1/server.py` from the parent folder).
@@ -38,6 +38,7 @@ What keeps it safe:
 - **Idle means idle.** A project's installs only go when it has had no commit, edit or Claude Code or Codex session for 7 days.
 - **Worktrees.** Proposed only when clean, on origin or merged (squash merges too, with `gh`), and their `.env`, local databases and other ignored files match the main checkout. `git worktree remove` is never forced.
 - **Content.** Archives, installers, anything git tracks, generic `build`/`dist` folders outside git, and folders holding a git checkout never get an ID. Big gitignored or non-git folders under your project roots (renders, run logs) are listed for you to judge.
+- **Links.** On Windows a junction (pnpm's `node_modules` is made of them) is removed as a link and never followed, so its target stays.
 - **Sync folders.** OneDrive, Dropbox and Nextcloud folders are never proposed, because a delete there deletes on the server too (Windows scan).
 - **Your call.** Nothing is deleted without your reply. Keep-lists in `~/.config/storage-reclaim/` (`never-touch.txt`, `decisions.tsv`, `apps.tsv`) remember what you said to keep.
 
@@ -49,7 +50,7 @@ The map files (`~/.local/state/storage-reclaim/*.html`, `*.stacks`) list every f
 
 | Option | Default | What it does |
 | --- | --- | --- |
-| `project_roots` | ~/Documents, ~/Projects, ~/code, ~/Developer, ~/src (those that exist; Windows adds ~\source\repos) | Folders that hold your repos, separated by `:` on macOS and `;` on Windows |
+| `project_roots` | ~/Documents, ~/Projects, ~/code, ~/Developer, ~/src (those that exist; Windows adds ~\source\repos and top-level folders on the system drive that hold a git repo, like C:\code) | Folders that hold your repos, separated by `:` on macOS and `;` on Windows |
 | `idle_days` | 7 | Days without a commit, edit or agent session before a project counts as idle |
 | `lock_dir` | empty | Folder name your sessions use to mark active work. A project holding a lock is left alone. |
 | `worktree_suffix` | empty | Folders ending in this hold other sessions' worktrees and are left alone |
