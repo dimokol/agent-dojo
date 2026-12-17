@@ -1,6 +1,6 @@
 ---
 name: disk-map
-description: Use when someone asks what is taking up space on a disk, folder or external drive on any OS (macOS, Linux, Windows; APFS, NTFS, exFAT, ext4), wants a TreeSize or WinDirStat style map, or wants to know what grew since an earlier scan. Read-only. To actually free space on this Mac, use storage-reclaim, which calls this.
+description: Use when someone asks what is taking up space on a disk, folder or external drive on any OS (macOS, Linux, Windows; APFS, NTFS, exFAT, ext4), wants a TreeSize or WinDirStat style map, or wants to know what grew since an earlier scan. Read-only. To actually free space on a Mac or a Windows PC, use storage-reclaim.
 ---
 
 # disk-map
