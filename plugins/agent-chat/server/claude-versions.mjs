@@ -2,8 +2,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { atomicJson, locked } from './store-files.mjs'
-import { trustedClaudeCommand, runningClaudeVersion, processExecutable } from './native-session.mjs'
+import { trustedClaudeCommand, runningClaudeVersion, processExecutable, claudeInstallPath } from './native-session.mjs'
 import { distribution } from './distribution.mjs'
+import { modeIs, ownedByMe } from './platform.mjs'
 
 const DEFAULT_VERSION = '2.1.296'
 const STATE_ROOT = process.env.AGENT_CHAT_STATE_ROOT || path.join(os.homedir(), '.local/state/agent-chat')
@@ -17,7 +18,7 @@ function privateRoot(stateRoot, create = false) {
   try {
     if (create && !fs.existsSync(stateRoot)) fs.mkdirSync(stateRoot, { recursive: true, mode: 0o700 })
     const stat = fs.lstatSync(stateRoot)
-    if (!stat.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o777) !== 0o700) throw unavailable()
+    if (!stat.isDirectory() || !ownedByMe(stat) || !modeIs(stat, 0o700)) throw unavailable()
     return true
   } catch (error) {
     if (!create && error.code === 'ENOENT') return false
@@ -29,7 +30,7 @@ function readRecords(stateRoot) {
   const file = path.join(stateRoot, 'claude-versions.json')
   try {
     const stat = fs.lstatSync(file)
-    if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== process.getuid() || (stat.mode & 0o777) !== 0o600) throw unavailable()
+    if (!stat.isFile() || stat.nlink !== 1 || !ownedByMe(stat) || !modeIs(stat, 0o600)) throw unavailable()
     const value = JSON.parse(fs.readFileSync(file, 'utf8'))
     if (!object(value) || value.schema !== 1 || !object(value.versions)) throw unavailable()
     for (const [version, record] of Object.entries(value.versions)) {
@@ -49,8 +50,8 @@ function readRecords(stateRoot) {
 export function installedClaudeVersion() {
   const binary = fs.realpathSync(path.join(os.homedir(), '.local/bin/claude'))
   if (!trustedClaudeCommand(binary)) throw Error('Unsupported Claude installation')
-  const version = path.basename(binary)
-  if (!VERSION.test(version)) throw Error('Unknown Claude version')
+  const version = claudeInstallPath(binary)?.version
+  if (!VERSION.test(version ?? '')) throw Error('Unknown Claude version')
   return version
 }
 
@@ -63,7 +64,10 @@ export function sessionClaudeVersion(session, { executable = processExecutable, 
 
 // Off, wake-ups never pause after a Claude update and no probe runs: the public plugin's
 // default. Only the exact value 'off' turns it off.
-export const versionCheckOff = (env = process.env) => (env.AGENT_CHAT_VERSION_CHECK ?? distribution.versionCheck) === 'off'
+// The check guards the CLI's private socket, which an update can break. The asyncRewake hook
+// (AGENT_CHAT_WAKE=hook) is a documented feature and a broken one only loses the wake, never the
+// mail, so hook mode skips the check and its two-turn verification after every Claude update.
+export const versionCheckOff = (env = process.env) => (env.AGENT_CHAT_VERSION_CHECK ?? distribution.versionCheck) === 'off' || env.AGENT_CHAT_WAKE === 'hook'
 export function isVerifiedVersion(version, { stateRoot = STATE_ROOT, env = process.env } = {}) {
   if (versionCheckOff(env)) return true
   if (typeof version !== 'string' || !VERSION.test(version)) return false

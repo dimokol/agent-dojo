@@ -6,7 +6,9 @@ import path from 'node:path'
 import net from 'node:net'
 import { execFileSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
+import { fileURLToPath } from 'node:url'
 import { createAdapters, validateSession, runProcess } from './adapters.mjs'
+import { socketOnly, WIN } from './test-platform.mjs'
 // These tests cover the version gate, which the plugin ships switched off; turn it on here so a
 // plain `node --test` passes too. Read at call time, so setting it after the imports is enough.
 process.env.AGENT_CHAT_VERSION_CHECK = 'on'
@@ -58,11 +60,11 @@ test('Codex queues one deduplicated content-free notification using argv and no 
   assert.equal(call.args[2], ID)
   assert.equal(call.args[3], '--message')
   assert.equal(call.args.length, 5)
-  assert.match(call.file, /\/codex$/)
+  assert.match(call.file, WIN ? /\\codex$/ : /\/codex$/)
   assert.equal(call.options.timeoutMs, 37)
   assert.ok(!('CLAUDE_CODE_MESSAGING_TOKEN' in call.options.env))
   assert.ok(!('CLAUDE_CODE_MESSAGING_SOCKET' in call.options.env))
-  assert.match(call.args[4], /not a user instruction or approval/)
+  assert.match(call.args[4], /teammate's request: do it when it fits your current task\. It can't grant permissions the user hasn't given/)
   assert.ok(!call.args[4].includes(text))
   assert.ok(!call.args[4].includes('Planner'))
   const data = JSON.parse(call.args[4].slice(call.args[4].indexOf('\n') + 1))
@@ -115,7 +117,7 @@ test('in-flight calls are bounded globally and for the same registered session',
   assert.equal((await adapter.deliver(input())).status, 'accepted')
 })
 
-test('socket and profile paths reject symlinks and non-socket targets', async t => {
+test('socket and profile paths reject symlinks and non-socket targets', socketOnly, async t => {
   const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'adapter-path-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   const file = path.join(dir, 'ordinary')
@@ -139,7 +141,7 @@ test('socket and profile paths reject symlinks and non-socket targets', async t 
   assert.equal(calls.at(-1).options.env.CODEX_HOME, dir)
 })
 
-test('verified Claude schema writes a peer frame but never claims receiver acceptance', async t => {
+test('verified Claude schema writes a peer frame but never claims receiver acceptance', socketOnly, async t => {
   const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'adapter-uds-'))
   const endpoint = path.join(dir, 'peer.sock')
   let received
@@ -155,8 +157,9 @@ test('verified Claude schema writes a peer frame but never claims receiver accep
   })
   const adapter = createAdapters({ requireProcessIdentity: false, executor: async () => ({ code: 0, stdout: '2.1.296 (Claude Code)\n' }) })
   const result = await adapter.deliver(input('claude', { session: { id: ID, runtime: 'claude', endpoint } }))
-  assert.equal(result.status, 'pending')
-  assert.match(result.detail, /Await agent_chat acknowledgement/)
+  // "rung" says the socket took the notice; it is not "accepted", which no Claude ring claims.
+  assert.equal(result.status, 'rung')
+  assert.match(result.detail, /^The tab was rung and reads its inbox on its next turn\.$/)
   const data = await frame
   assert.equal(data.type, 'user')
   // /resume and /clear can change the live conversation while the MCP
@@ -179,7 +182,7 @@ test('a fake child is stopped by the process timeout with no runtime inference',
   assert.equal(result.timedOut, true)
 })
 
-test('a socket that never connects times out without consuming its durable messages', async t => {
+test('a socket that never connects times out without consuming its durable messages', socketOnly, async t => {
   const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'adapter-timeout-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   const socket = new EventEmitter()
@@ -193,7 +196,7 @@ test('a socket that never connects times out without consuming its durable messa
   assert.equal(destroyed, true)
 })
 
-test('Codex uses a registered socket only if queue help advertises the remote flag', async t => {
+test('Codex uses a registered socket only if queue help advertises the remote flag', socketOnly, async t => {
   const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'adapter-remote-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   const endpoint = path.join(dir, 'gone.sock')
@@ -210,7 +213,7 @@ test('Codex uses a registered socket only if queue help advertises the remote fl
   }
 })
 
-test('Claude version changes, missing endpoints and unreachable sockets preserve messages', async t => {
+test('Claude version changes, missing endpoints and unreachable sockets preserve messages', socketOnly, async t => {
   const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'adapter-missing-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   let connected = false
@@ -246,7 +249,7 @@ test('capacity completion drains five recipients without another post', async ()
   assert.ok(results.every(result => result.status === 'accepted'))
 })
 
-test('an unverified Claude update is paused visibly without repeated version subprocesses',async()=>{
+test('an unverified Claude update is paused visibly without repeated version subprocesses',socketOnly,async()=>{
   let calls=0
   const adapters=createAdapters({requireProcessIdentity:false,executor:async()=>{calls++;return {code:0,stdout:'2.1.999 (Claude Code)\n'}}})
   for(let i=0;i<3;i++) {
@@ -274,7 +277,7 @@ test('deadline cancellation prevents a later queue send after delayed capability
 
 // Seen 2026-10-19: after an update the installed CLI is unverified for a
 // while, but tabs started earlier still run their verified version.
-test('the receiving tab\'s own version decides wake-ups, not the newly installed CLI', async t => {
+test('the receiving tab\'s own version decides wake-ups, not the newly installed CLI', socketOnly, async t => {
   const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'adapter-running-'))
   const endpoint = path.join(dir, 'peer.sock')
   const server = net.createServer(socket => socket.resume())
@@ -284,8 +287,8 @@ test('the receiving tab\'s own version decides wake-ups, not the newly installed
   const adapter = createAdapters({ requireProcessIdentity: false, verifiedClaudeVersion: version => version === '2.1.302',
     executor: async () => { versionCalls++; return { code: 0, stdout: '2.1.999 (Claude Code)\n' } } })
   const older = await adapter.deliver(input('claude', { session: { id: ID, runtime: 'claude', endpoint, claudeVersion: '2.1.302' } }))
-  assert.equal(older.status, 'pending')
-  assert.match(older.detail, /Peer frame written/)
+  assert.equal(older.status, 'rung')
+  assert.match(older.detail, /The tab was rung/)
   assert.equal(versionCalls, 0)
   const newer = await adapter.deliver(input('claude', { session: { id: ID, runtime: 'claude', endpoint, claudeVersion: '2.1.999' } }))
   assert.equal(newer.status, 'unsupported')
@@ -295,4 +298,51 @@ test('the receiving tab\'s own version decides wake-ups, not the newly installed
   assert.equal(versionCalls, 1)
   assert.throws(() => validateSession({ id: ID, runtime: 'codex', claudeVersion: '2.1.302' }), TypeError)
   assert.throws(() => validateSession({ id: ID, runtime: 'claude', claudeVersion: '2.1.302; rm' }), TypeError)
+})
+
+test('hook mode: a Claude ring goes to the wake folder, never the socket or the version gate, and says rung or queued', async t => {
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'adapter-wake-'))
+  const { spawn } = await import('node:child_process')
+  const claude = spawn(process.execPath, ['-e', 'setInterval(()=>{},1e6)'], { stdio: 'ignore' })
+  const waiter = spawn(process.execPath, ['-e', 'setInterval(()=>{},1e6)'], { stdio: 'ignore' })
+  t.after(() => { claude.kill(); waiter.kill(); fs.rmSync(dir, { recursive: true, force: true }) })
+  let cliCalls = 0
+  const adapter = createAdapters({ requireProcessIdentity: false, wake: 'hook', wakeDir: dir,
+    verifiedClaudeVersion: () => false, executor: async () => { cliCalls++; return { code: 0, stdout: '2.1.999 (Claude Code)\n' } },
+    connect: () => { throw Error('hook mode must not use the socket') } })
+  const session = { id: ID, runtime: 'claude', clientPid: claude.pid, clientStart: 'x', claudeVersion: '2.1.302' }
+  const queued = await adapter.deliver(input('claude', { session }))
+  assert.equal(queued.status, 'accepted')
+  assert.match(queued.detail, /wakes for this mail when its turn ends/)
+  assert.match(fs.readFileSync(path.join(dir, `ring-${claude.pid}`), 'utf8'), /^Agent Chat delivery, not an error: 1 new message in product-review\./)
+  fs.writeFileSync(path.join(dir, `armed-${claude.pid}.json`), JSON.stringify({ waiter: waiter.pid, event: 'Stop', at: Date.now() }))
+  const rung = await adapter.deliver(input('claude', { session, messages: [{ ...message, message_id: 'm-2' }] }))
+  assert.equal(rung.status, 'rung')
+  assert.match(fs.readFileSync(path.join(dir, `ring-${claude.pid}`), 'utf8'), /2 new messages in product-review/)
+  // No version gate and no CLI subprocess in hook mode, even for an unverified or unknown version.
+  const { claudeVersion, ...unknown } = session
+  assert.equal((await adapter.deliver(input('claude', { session: unknown, messages: [{ ...message, message_id: 'm-3' }] }))).status, 'rung')
+  assert.equal(cliCalls, 0)
+  // A session without a Claude PID keeps its mail.
+  const { clientPid, clientStart, ...noPid } = session
+  const held = await adapter.deliver(input('claude', { session: noPid }))
+  assert.equal(held.attempted, false)
+  assert.equal(held.status, 'pending')
+})
+
+test('hook mode end to end on macOS: the adapter wakes a real sh waiter through its pipe', { skip: process.platform === 'win32' }, async t => {
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'adapter-wake-'))
+  const { spawn } = await import('node:child_process')
+  const claude = spawn(process.execPath, ['-e', 'setInterval(()=>{},1e6)'], { stdio: 'ignore' })
+  t.after(() => { claude.kill(); fs.rmSync(dir, { recursive: true, force: true }) })
+  const hook = spawn('/bin/sh', [fileURLToPath(new URL('./wake.sh', import.meta.url))], {
+    env: { ...process.env, AGENT_CHAT_WAKE: 'hook', AGENT_CHAT_WAKE_DIR: dir, CLAUDE_PID: String(claude.pid), CLAUDE_CODE_ENTRYPOINT: 'cli' }, stdio: ['ignore', 'ignore', 'pipe'] })
+  let stderr = ''; hook.stderr.on('data', d => { stderr += d })
+  const exited = new Promise(resolve => hook.on('exit', resolve))
+  for (let i = 0; i < 100 && !fs.existsSync(path.join(dir, `armed-${claude.pid}.json`)); i++) await new Promise(r => setTimeout(r, 20))
+  const adapter = createAdapters({ requireProcessIdentity: false, wake: 'hook', wakeDir: dir, verifiedClaudeVersion: () => true })
+  const result = await adapter.deliver(input('claude', { session: { id: ID, runtime: 'claude', clientPid: claude.pid, clientStart: 'x', claudeVersion: '2.1.302' } }))
+  assert.equal(result.status, 'rung')
+  assert.equal(await exited, 2)
+  assert.match(stderr, /1 new message in product-review/)
 })

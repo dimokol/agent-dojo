@@ -12,7 +12,7 @@ It writes only its snapshots (`~/.local/state/storage-reclaim/`) and the keep-li
 
 ## Delete
 
-- Re-check in use: `lsof +D <path>` on small folders; for big trees, `lsof -a -d cwd` plus a `grep` of `ps -axo command` for the path and its project.
+- Re-check in use: the ACTIONS command for a delete row is `zsh scripts/recheck.sh --rm -- <paths>`. It re-checks open files, cwds, command lines, running apps (`apps.tsv`), dev processes in the repo, never-touch, `.git` and `.env` files and folders that hold a git checkout (real paths too, through symlinks), deletes only the paths that pass, and prints what each freed (du and df) with free space before and after. Run it as printed.
 - R rows: give the user the exact `sudo` command to paste into Terminal.app. The `!` prefix can't answer a password prompt.
 - `rm -rf` can stop partway through a tree without write permission. Run `chmod -R u+w` and finish, or report the folder as still there.
 - Measure free space with `df` on `/System/Volumes/Data`, not `/`, which is a sealed system snapshot.

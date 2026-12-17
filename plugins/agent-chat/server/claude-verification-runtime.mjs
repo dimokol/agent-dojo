@@ -3,6 +3,7 @@ import path from 'node:path'
 import os from 'node:os'
 import { spawn, execFileSync } from 'node:child_process'
 import { processIdentity, isProcessLive } from './native-session.mjs'
+import { hasModeBits, ownedByMe } from './platform.mjs'
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
 const requireProof = (value, code) => { if (!value) throw new Error(code) }
 export function spawnVerificationPty(args, { cwd, env }) {
@@ -37,6 +38,14 @@ sys.exit(actor.returncode if actor.returncode is not None and actor.returncode>=
 `
   return spawn('/usr/bin/python3', ['-c', bridge, JSON.stringify(args)], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] })
 
+}
+// Claude 2.1.322+ places each word with a cursor move (ESC[<n>G or ESC[<n>C) instead of printing
+// a space, so those moves become a space before the other escapes are stripped.
+export function terminalText(tail) {
+  return tail.replace(/\x1b\[\d*[GC]/g, ' ').replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').replace(/\x1b\][\s\S]*?(?:\x07|\x1b\\)/g, '')
+}
+export function folderTrustPrompt(text) {
+  return /(?:trust (?:this|the) folder|trust the files in this folder|project you created or one you trust)/i.test(text)
 }
 // Started from inside a Claude tab, the probe inherits the tab's child-session marker and saves
 // no transcript, so /resume finds nothing. Only the resume case needs one.
@@ -115,7 +124,7 @@ export function resumedTranscriptProof({ cwd, configHome = path.join(os.homedir(
   let buffer
   try {
     const stat = fs.lstatSync(file)
-    if (!stat.isFile() || stat.uid !== process.getuid() || stat.nlink !== 1 || (stat.mode & 0o022)) throw new Error('UNSAFE_OWNED_TRANSCRIPT')
+    if (!stat.isFile() || !ownedByMe(stat) || stat.nlink !== 1 || hasModeBits(stat, 0o022)) throw new Error('UNSAFE_OWNED_TRANSCRIPT')
     buffer = fs.readFileSync(file)
   } catch (error) { if (error.code === 'ENOENT') return { matched: false, bytes: 0 }; throw error }
   const rows = buffer.subarray(afterBytes).toString('utf8').split('\n').filter(Boolean).map(line => { try { return JSON.parse(line) } catch { return null } })

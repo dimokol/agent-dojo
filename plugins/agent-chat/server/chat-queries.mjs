@@ -1,10 +1,11 @@
 // Read-only views over a persisted store state. Nothing here writes, locks or
 // adopts; callers pass the state they already read under the store lock.
-import { isBroadcast, readState } from './message-policy.mjs'
+import { isBroadcast, readState, wakes } from './message-policy.mjs'
 import { recipientStates } from './read-index.mjs'
 
 const seenStatuses = new Set(['delivered', 'acked', 'received', 'handled'])
-const statusRank = ['joined', 'not_in_room', 'closed', 'left', 'never_joined']
+// 'unopened': the tab came back after a VS Code relaunch and resumes when opened (unopened-tabs.mjs).
+const statusRank = ['joined', 'not_in_room', 'unopened', 'closed', 'left', 'never_joined']
 const byName = (a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()) || String(a.participant_id).localeCompare(String(b.participant_id))
 const rowsOf = rs => [...Object.values(rs?.members ?? {}), ...Object.values(rs?.retired_members ?? {})]
 
@@ -27,16 +28,31 @@ function memberStatus(member) {
   if (member.left_reason === 'explicit') return 'left'
   return member.left_reason ? 'closed' : 'never_joined'
 }
-function roomStatus(rs, participantId, joinedElsewhere = new Set()) {
+function roomStatus(rs, participantId, joinedElsewhere = new Set(), isUnopened = () => false) {
   if (!participantId) return 'never_joined'
   const member = Object.values(rs.members).find(row => row.participant_id === participantId)
   // Retired rows belong to a closed owner whose name was explicitly taken over.
-  const status = member ? memberStatus(member) : Object.values(rs.retired_members ?? {}).some(row => row.participant_id === participantId) ? 'closed' : 'never_joined'
+  const status = member ? closedOrUnopened(memberStatus(member), member, isUnopened) : Object.values(rs.retired_members ?? {}).some(row => row.participant_id === participantId) ? 'closed' : 'never_joined'
   // A session joined in another room is live: its mail here waits until it joins this room.
   return status === 'never_joined' && joinedElsewhere.has(participantId) ? 'not_in_room' : status
 }
+// A closed row whose session has an unopened tab waiting reads 'unopened'. A throwing check reads closed.
+function closedOrUnopened(status, member, isUnopened) {
+  if (status !== 'closed') return status
+  try { return isUnopened(member.session) === true ? 'unopened' : status } catch { return status }
+}
 const canonicalName = (state, member) => state.participants?.[member.participant_id]?.name ?? member.agent
-const senderId = (state, message) => message.from_id ?? state.nameOwners?.[String(message.from).toLowerCase()]?.participant_id ?? null
+// One row per name: a retired owner's mail (a closed name another session took over) counts
+// under the name's current owner, never as a second row with the same name.
+function groupOf(state, row) {
+  const retired = state.participants?.[row.participant_id]
+  const name = retired && !retired.name && retired.previous_name
+  if (!name) return { key: row.participant_id ?? `to:${row.agent.toLowerCase()}`, name: row.agent, participant_id: row.participant_id ?? null }
+  const owner = state.nameOwners && Object.hasOwn(state.nameOwners, name.toLowerCase()) ? state.nameOwners[name.toLowerCase()].participant_id : null
+  const current = owner && state.participants[owner]?.name?.toLowerCase() === name.toLowerCase() ? owner : null
+  return current ? { key: current, name: state.participants[current].name, participant_id: current } : { key: `to:${name.toLowerCase()}`, name, participant_id: row.participant_id }
+}
+const senderId = (state, message) => { const key = String(message.from).toLowerCase(); return message.from_id ?? (state.nameOwners && Object.hasOwn(state.nameOwners, key) ? state.nameOwners[key].participant_id : null) ?? null }
 
 // Last seen is evidence the agent itself acted: its inbox returned content
 // (delivered or later receipts) or, when records are given, it posted.
@@ -54,11 +70,23 @@ function lastSeen(state, participantId, records) {
   return latest || null
 }
 
+// The rooms a name that is joined nowhere was in, its last one first. Rows hold no leave time, so a
+// room its tab closed in comes before one it left (a resume goes back there), then the one it
+// acted in last, then the one it joined last.
+export function lastRooms(state, participantId, records) {
+  return Object.entries(state.rooms).flatMap(([room, rs]) => {
+    const status = roomStatus(rs, participantId)
+    return ['left', 'closed'].includes(status) ? [{ room, status, seen: lastSeen({ rooms: { [room]: rs } }, participantId, records) ?? 0 }] : []
+  }).reverse().sort((a, b) => Number(b.status === 'closed') - Number(a.status === 'closed') || b.seen - a.seen)
+    .map(({ room, status }) => ({ room, status }))
+}
+
 // isLive(member) and isClosed(member) are synchronous: precompute async adapter
 // presence and Claude version verification. Unknown presence (a throw) reads
 // as not wakeable now. A joined member whose tab is definitely gone reads as
-// closed before the next delivery attempt records it.
-export function members(state, room, now, isLive, records, isClosed = () => false) {
+// closed before the next delivery attempt records it, or unopened when
+// isUnopened(session) says a restored tab is waiting to resume it.
+export function members(state, room, now, isLive, records, isClosed = () => false, isUnopened = () => false) {
   const rs = state.rooms?.[room]
   if (!rs) return []
   return Object.values(rs.members).filter(member => memberStatus(member) !== 'never_joined').map(member => {
@@ -69,14 +97,14 @@ export function members(state, room, now, isLive, records, isClosed = () => fals
     }
     const seen = lastSeen(state, member.participant_id, records)
     return { name: canonicalName(state, member), participant_id: member.participant_id ?? null, runtime: member.session.runtime,
-      joined: member.joined && !closed, status: closed ? 'closed' : memberStatus(member), wakeable: live,
+      joined: member.joined && !closed, status: closedOrUnopened(closed ? 'closed' : memberStatus(member), member, isUnopened), wakeable: live,
       last_seen: seen === null ? null : new Date(seen).toISOString(), last_seen_age: seen === null ? null : formatAge(now - seen) }
   }).sort(byName)
 }
 
 // records(room) returns that room's canonical records with cursors. Messages
 // never touch the state file, so unowned addressees and legacy proof need them.
-export function unreadReport(state, now, records) {
+export function unreadReport(state, now, records, isUnopened = () => false) {
   const groups = new Map(), unknown = new Map(), damaged_rooms = []
   let orphanCount = 0, orphanOldest = null
   const joinedElsewhere = new Set(Object.values(state.rooms).flatMap(rs => Object.values(rs.members).filter(row => row.joined).map(row => row.participant_id)))
@@ -93,13 +121,13 @@ export function unreadReport(state, now, records) {
           continue
         }
         if (!['unread', 'delivered'].includes(row.read_state)) continue
-        const key = row.participant_id ?? `to:${row.agent.toLowerCase()}`
-        const group = groups.get(key) ?? { name: row.agent, participant_id: row.participant_id ?? null, rooms: new Map() }
-        const status = roomStatus(rs, row.participant_id, joinedElsewhere)
+        const { key, name, participant_id } = groupOf(state, row)
+        const group = groups.get(key) ?? { name, participant_id, rooms: new Map() }
+        const status = roomStatus(rs, participant_id, joinedElsewhere, isUnopened)
         const entry = group.rooms.get(room) ?? { room, status, unread: 0, delivered: 0, at: null }
         entry[row.read_state]++; entry.at = older(entry.at, at)
         group.rooms.set(room, entry); groups.set(key, group)
-        if (row.read_state === 'unread' && !['joined', 'not_in_room'].includes(status) && !isBroadcast(message.to)) { orphanCount++; orphanOldest = older(orphanOldest, at) }
+        if (row.read_state === 'unread' && !['joined', 'not_in_room', 'unopened'].includes(status) && !isBroadcast(message.to)) { orphanCount++; orphanOldest = older(orphanOldest, at) }
       }
     }
   }
@@ -128,4 +156,47 @@ export function sessionUnread(state) {
     if (member.participant_id) sessions.set(member.participant_id, entry)
   }
   return [...sessions.values()]
+}
+
+const joinedIds = state => new Set(Object.values(state.rooms).flatMap(rs => Object.values(rs.members).filter(row => row.joined).map(row => row.participant_id)))
+// Why mail for a name not joined in this room waits: its tab closed or is not opened yet, or the
+// name is elsewhere, left or never joined. A name joined in another room is a live tab, so not closed.
+export function absentReason(state, rs, participantId, joined = joinedIds(state), isUnopened = () => false) {
+  if (joined.has(participantId)) return 'not_in_room'
+  const status = roomStatus(rs ?? { members: {} }, participantId, new Set(), isUnopened)
+  return status === 'closed' || status === 'unopened' ? status : 'not_in_room'
+}
+
+// 2.0.0 to 2.0.2 stored every transport outcome as status notified plus an error text, success
+// included. Only a ring (2.0.2's wording or 2.0.0/2.0.1's "Peer frame written") or a Codex queue
+// that went through reads as such; any other text there was an uncertain write. The view maps it
+// the 2.0.3 way and drops the error key; disk keeps it.
+const legacySuccess = /^(The tab was rung|Peer frame written|Codex queue command accepted)/
+export function receiptView(receipt) {
+  if (!receipt || receipt.state || typeof receipt.error !== 'string') return receipt
+  const { error, ...rest } = receipt
+  if (receipt.status !== 'notified') return ['pending', 'failed'].includes(receipt.status) ? receipt : rest
+  return legacySuccess.test(error) ? rest : { ...rest, state: 'held', reason: 'write_uncertain' }
+}
+
+// The sender's view of mail it sent: per message, per recipient, the delivery state and read state.
+// A receipt written by an older release has no state; its status decides.
+export function sentReport(state, room, participantId, records, limit = 20, isUnopened = () => false) {
+  const rs = state.rooms[room]
+  if (!rs || !participantId) return []
+  const joined = joinedIds(state)
+  const sent = records(room).filter(message => (message.from_id ?? senderId(state, message)) === participantId).slice(-limit)
+  return sent.map(message => ({ sent: true, message_id: message.id, to: message.to, recipients: recipientStates(state, rs, message, participantId).map(entry => {
+    const row = rowsOf(rs).find(member => member.participant_id === entry.participant_id)
+    const receipt = receiptView(row?.deliveries[message.id])
+    const held = reason => ({ state: 'held', ...(reason ? { reason } : {}) })
+    let view
+    if (!['unread', 'unknown_legacy'].includes(entry.read_state)) view = receipt?.state ? { state: receipt.state } : {}
+    else if (receipt?.status === 'notified' && receipt.state !== 'held') view = { state: receipt.state ?? (row.session.runtime === 'codex' ? 'queued' : 'rung') }
+    else if (receipt?.status === 'notified') view = held(receipt.reason)
+    else if (receipt?.status === 'dispatching') view = held(receipt.state === 'held' ? receipt.reason : 'ringing')
+    else if (!row?.joined) view = held(absentReason(state, rs, entry.participant_id, joined, isUnopened))
+    else view = held(receipt?.state === 'held' ? receipt.reason : wakes(message) ? 'waiting' : 'no_wake')
+    return { agent: entry.agent, ...view, read_state: entry.read_state }
+  }) }))
 }

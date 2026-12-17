@@ -88,6 +88,7 @@ eq "field load" "load 2.4" "$(probe --field load)"
 eq "field disk" "disk 100G" "$(probe --field disk)"
 eq "field level" "pressure OK" "$(probe --field level)"
 probe --field bogus >/dev/null 2>&1; eq "bad field exits 2" 2 $?
+eq "segments: all six in one run" "CPU 10%|RAM 50%|swap 50%|load 2.4|disk 100G|pressure OK|" "$(probe --segments | tr '\036' '|')"
 c=$(PCOLOR= probe --field level); eq "green when OK" "$(printf '\033[32mpressure OK\033[0m')" "$c"
 
 echo "== macOS: thresholds =="
@@ -97,7 +98,7 @@ eq "RED color" "$(printf '\033[31mRAM 96%%\033[0m')" "$(PCOLOR= probe --field ra
 mkenv; DISKKB=15728640; write_stubs
 eq "15 GB free is AMBER" AMBER "$(jf "$(probe --json)" .level)"
 mkenv; DISKKB=5242880; write_stubs
-eq "5 GB free is RED" RED "$(jf "$(probe --json)" .level)"
+eq "macOS: 5 GB free stops at AMBER" AMBER "$(jf "$(probe --json)" .level)"
 mkenv; LOAD="13.0"; write_stubs
 eq "load 13 on 8 cores is AMBER (1.5x = 12)" AMBER "$(jf "$(probe --json)" .level)"
 mkenv; LOAD="25.0"; write_stubs
@@ -155,6 +156,30 @@ mkenv; OSNAME=FreeBSD; write_stubs
 eq "unsupported OS: UNKNOWN" UNKNOWN "$(jf "$(probe --json)" .level)"
 mkenv; printf '#!/bin/sh\necho Darwin garbage\n' > "$BIN/sysctl"
 eq "garbage sysctl output is ignored" null "$(jf "$(probe --json)" .load1)"
+
+echo "== Windows (Git Bash): powershell stub =="
+mkenv; OSNAME=MINGW64_NT-10.0-19045; write_stubs
+# cpu 30%, 16 GB RAM with 4 GB free (75% used), commit 32 GB with 4 GB free (87%)
+printf '#!/bin/sh\nprintf "30 16777216 4194304 33554432 4194304\\r\\n"\n' > "$BIN/powershell.exe"; chmod +x "$BIN/powershell.exe"
+out=$(NUMBER_OF_PROCESSORS=8 probe --json)
+eq "windows cpu" 30 "$(jf "$out" .cpu_pct)"
+eq "windows ram" 75 "$(jf "$out" .ram_pct)"
+eq "windows commit charge in the swap slot" 87 "$(jf "$out" .swap_pct)"
+eq "windows level from commit charge" AMBER "$(jf "$out" .level)"
+eq "windows statusline names commit" "CPU 30% | RAM 75% | commit 87% | load n/a | disk 100G | pressure AMBER" "$(rm -f "$WORK"/env/tmp/*.cache; NUMBER_OF_PROCESSORS=8 probe --statusline)"
+# As on the Mac, RED means memory is short. A CPU spike alone stops at AMBER (the PC refused
+# spawns at RAM 49%, commit 69%).
+mkenv; OSNAME=MINGW64_NT-10.0-19045; write_stubs
+# cpu 99%, RAM 50% used, commit 60% used
+printf '#!/bin/sh\nprintf "99 16777216 8388608 33554432 13421773\\r\\n"\n' > "$BIN/powershell.exe"; chmod +x "$BIN/powershell.exe"
+eq "windows cpu spike alone is AMBER, not RED" AMBER "$(jf "$(NUMBER_OF_PROCESSORS=8 probe --json)" .level)"
+mkenv; OSNAME=MINGW64_NT-10.0-19045; write_stubs
+# cpu 10%, RAM 95% used
+printf '#!/bin/sh\nprintf "10 16777216 838861 33554432 13421773\\r\\n"\n' > "$BIN/powershell.exe"; chmod +x "$BIN/powershell.exe"
+eq "windows RAM short is still RED" RED "$(jf "$(NUMBER_OF_PROCESSORS=8 probe --json)" .level)"
+mkenv; OSNAME=MSYS_NT-10.0; write_stubs
+printf '#!/bin/sh\nexit 1\n' > "$BIN/powershell.exe"; printf '#!/bin/sh\nexit 1\n' > "$BIN/df"; chmod +x "$BIN/powershell.exe"
+eq "windows without powershell: UNKNOWN" UNKNOWN "$(jf "$(probe --json)" .level)"
 
 echo "== Linux: fake /proc =="
 linux_proc() { # idle-total pair is written by caller; here meminfo, loadavg and cpu lines
@@ -250,7 +275,7 @@ b=$(probe --json)
 eq "second call inside 4 s reuses the sample" "$a" "$b"
 c=$(PRESSURE_CACHE_TTL=0 probe --json)
 eq "ttl 0 resamples (disk now 1 GB)" 1.0 "$(jf "$c" .disk_free_gb)"
-eq "ttl 0 resample is RED on disk" RED "$(jf "$c" .level)"
+eq "ttl 0 resample is AMBER on disk (macOS cap)" AMBER "$(jf "$c" .level)"
 mkenv
 mkdir -p "$WORK/env/a" "$WORK/env/b"
 a=$(cd "$WORK/env/a" && probe --json)

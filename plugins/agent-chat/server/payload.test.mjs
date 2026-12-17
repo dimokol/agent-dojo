@@ -38,7 +38,7 @@ test('history defaults to the last 20 messages, each with its cursor', async t =
   const s = setup(t)
   await s.sender.call('create_room', { room: 'room', title: 'Room' })
   await s.join(s.sender, 'Sender')
-  for (let index = 0; index < 25; index++) await s.sender.call('post', { room: 'room', from: 'Sender', to: 'all', message: `m${index}` })
+  for (let index = 0; index < 25; index++) await s.sender.call('post', { room: 'room', from: 'Sender', to: 'all', fyi: true, message: `m${index}` })
   const recent = await s.sender.call('history', { room: 'room' })
   assert.deepEqual(recent.map(item => item.message), Array.from({ length: 20 }, (_, index) => `m${index + 5}`))
   assert.deepEqual(recent.map(item => item.cursor), Array.from({ length: 20 }, (_, index) => index + 6))
@@ -51,12 +51,12 @@ test('a post result explains only the doorbells that were not accepted', async t
   await accepted.sender.call('create_room', { room: 'room', title: 'Room' })
   await accepted.join(accepted.sender, 'Sender'); await accepted.join(accepted.receiver, 'Receiver')
   const ok = await accepted.sender.call('post', { room: 'room', from: 'Sender', to: 'Receiver', message: 'hi' })
-  assert.deepEqual(ok.delivery, [{ agent: 'Receiver', transport: 'accepted' }])
+  assert.deepEqual(ok.delivery, [{ agent: 'Receiver', state: 'queued' }])
   const busy = setup(t, { status: 'pending', attempted: false, detail: 'adapter busy' })
   await busy.sender.call('create_room', { room: 'room', title: 'Room' })
   await busy.join(busy.sender, 'Sender'); await busy.join(busy.receiver, 'Receiver')
   const held = await busy.sender.call('post', { room: 'room', from: 'Sender', to: 'Receiver', message: 'hi' })
-  assert.deepEqual(held.delivery, [{ agent: 'Receiver', transport: 'pending', detail: 'adapter busy' }])
+  assert.deepEqual(held.delivery, [{ agent: 'Receiver', state: 'held', reason: 'unavailable', detail: 'adapter busy' }])
 })
 
 test('the two tools a woken Claude session needs first skip deferred tool search', () => {
