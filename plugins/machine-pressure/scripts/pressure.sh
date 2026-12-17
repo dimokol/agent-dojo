@@ -35,7 +35,17 @@
 #                                    on Linux a tmpfs folder falls back to $HOME's disk, then /)
 #   LOAD_AMBER_X 1.5, LOAD_RED_X 3   1-minute load as a multiple of the core count
 #
-# Test hooks: PRESSURE_PROC_ROOT (fake /proc), PRESSURE_CACHE_TTL (seconds).
+#   SWAPOUT_RED 100, SWAPOUT_SAMPLES 4   macOS: RED when at least SWAPOUT_SAMPLES of the last 8
+#                                    loadlog samples (15 s apart, so 2 minutes) swapped out
+#                                    SWAPOUT_RED pages/s or more. Read from loadlog's own file
+#                                    (~/Library/Logs/machine-load/<date>.jsonl), so it costs no
+#                                    extra sampling; ignored when the file is missing or older
+#                                    than 2 minutes. Why: on 2026-12-16 the Mac stalled at load
+#                                    385 with the CPU 55% busy; memory was the cause, and 100-800
+#                                    swap-outs/s held for 20 minutes while RAM stayed under 93%.
+#
+# Test hooks: PRESSURE_PROC_ROOT (fake /proc), PRESSURE_CACHE_TTL (seconds),
+# PRESSURE_LOADLOG (the loadlog file to read).
 
 set -u
 
@@ -57,7 +67,7 @@ CPUSTATE="$TMP/machine-pressure-$UIDN.cpu"
 TTL=${PRESSURE_CACHE_TTL:-4}
 case $TTL in ''|*[!0-9]*) TTL=4 ;; esac
 
-cpu=""; ram=""; swap=""; load1=""; disk=""; cores=""; mem=""
+cpu=""; ram=""; swap=""; load1=""; disk=""; cores=""; mem=""; swo=""
 
 isnum() { case $1 in ''|*[!0-9.]*|*.*.*|.) return 1 ;; esac; return 0; }
 
@@ -109,6 +119,19 @@ sample_darwin() {
   # 1 normal, 2 warn, 4 critical
   mem=$(sysctl -n kern.memorystatus_vm_pressure_level 2>/dev/null)
   case $mem in ''|*[!0-9]*|0) mem="" ;; esac
+
+  sample_swapouts
+}
+
+# macOS: how many of loadlog's last 8 samples swapped out SWAPOUT_RED pages/s or more.
+sample_swapouts() {
+  _ll=${PRESSURE_LOADLOG:-${HOME:-}/Library/Logs/machine-load/$(date +%Y-%m-%d).jsonl}
+  [ -r "$_ll" ] || return 0
+  _m=$(stat -f %m "$_ll" 2>/dev/null); isnum "$_m" || return 0
+  [ $(( $(date +%s) - _m )) -le 120 ] || return 0
+  swo=$(tail -n 8 "$_ll" 2>/dev/null | awk -v r="$(cfg swapout_red 100)" '
+    match($0, /"page":\[[^],]*,[0-9.]+/) { split(substr($0, RSTART, RLENGTH), a, ","); if (a[2] + 0 >= r + 0) c++ }
+    END { print c + 0 }')
 }
 
 # Windows: CPU load, physical memory and commit charge in one powershell call (about 0.3 to 0.6 s,
@@ -173,19 +196,19 @@ undash() { if [ "$1" = "-" ]; then printf ''; else printf '%s' "$1"; fi; }
 
 load_cache() {
   [ -r "$CACHE" ] || return 1
-  read -r c_ts c_cpu c_ram c_swap c_load c_disk c_cores c_mem < "$CACHE" 2>/dev/null || return 1
+  read -r c_ts c_cpu c_ram c_swap c_load c_disk c_cores c_mem c_swo < "$CACHE" 2>/dev/null || return 1
   case ${c_ts:-x} in *[!0-9]*) return 1 ;; esac
-  [ -n "${c_mem:-}" ] || return 1
+  [ -n "${c_swo:-}" ] || return 1
   age=$(( $(date +%s) - c_ts ))
   [ "$age" -ge 0 ] && [ "$age" -lt "$TTL" ] || return 1
   cpu=$(undash "$c_cpu"); ram=$(undash "$c_ram"); swap=$(undash "$c_swap")
-  load1=$(undash "$c_load"); disk=$(undash "$c_disk"); cores=$(undash "$c_cores"); mem=$(undash "$c_mem")
+  load1=$(undash "$c_load"); disk=$(undash "$c_disk"); cores=$(undash "$c_cores"); mem=$(undash "$c_mem"); swo=$(undash "$c_swo")
   return 0
 }
 
 store_cache() {
-  printf '%s %s %s %s %s %s %s %s\n' "$(date +%s)" "$(dash "$cpu")" "$(dash "$ram")" "$(dash "$swap")" \
-    "$(dash "$load1")" "$(dash "$disk")" "$(dash "$cores")" "$(dash "$mem")" > "$CACHE.$$" 2>/dev/null \
+  printf '%s %s %s %s %s %s %s %s %s\n' "$(date +%s)" "$(dash "$cpu")" "$(dash "$ram")" "$(dash "$swap")" \
+    "$(dash "$load1")" "$(dash "$disk")" "$(dash "$cores")" "$(dash "$mem")" "$(dash "$swo")" > "$CACHE.$$" 2>/dev/null \
     && mv -f "$CACHE.$$" "$CACHE" 2>/dev/null
   rm -f "$CACHE.$$" 2>/dev/null
   return 0
@@ -198,7 +221,7 @@ if ! load_cache; then
     MINGW*|MSYS*|CYGWIN*) sample_windows; sample_disk ;;
     *) ;;
   esac
-  for _v in cpu ram swap load1 disk cores mem; do
+  for _v in cpu ram swap load1 disk cores mem swo; do
     eval "isnum \"\$$_v\"" || eval "$_v="
   done
   store_cache
@@ -227,6 +250,8 @@ if [ -n "$mem" ]; then # macOS: the worse of RAM in use and the kernel's pressur
   s_mem=$(awk -v m="$mem" 'BEGIN{print (m>=4)?2:(m>=2)?1:0}')
   [ "$s_mem" -gt "$s_ram" ] && s_ram=$s_mem
 fi
+# macOS: sustained swap-outs are RED on their own (shown in the RAM segment's color).
+if [ -n "$swo" ] && [ "$swo" -ge "$(cfg swapout_samples 4)" ]; then s_ram=2; fi
 s_swap=$(lvl "$swap" "$SWAP_AMBER" "$SWAP_RED")
 # macOS: swap is shown only (-2: no color, no level).
 [ "$OS" = Darwin ] && [ -n "$swap" ] && s_swap=-2
@@ -295,9 +320,9 @@ esac
 
 case "${1:-}" in
   --json)
-    printf '{"level":"%s","verdict":"%s","cpu_pct":%s,"ram_pct":%s,"swap_pct":%s,"load1":%s,"cores":%s,"disk_free_gb":%s,"mem_pressure":%s}\n' \
+    printf '{"level":"%s","verdict":"%s","cpu_pct":%s,"ram_pct":%s,"swap_pct":%s,"load1":%s,"cores":%s,"disk_free_gb":%s,"mem_pressure":%s,"swapout_samples":%s}\n' \
       "$level" "$verdict" "$(jnum "$cpu")" "$(jnum "$ram")" "$(jnum "$swap")" "$(jnum "$load1")" \
-      "$(jnum "$cores")" "$(jnum "$disk")" "$j_mem"
+      "$(jnum "$cores")" "$(jnum "$disk")" "$j_mem" "$(jnum "$swo")"
     ;;
   --statusline)
     printf '%s | %s | %s | %s | %s | %s\n' "$(seg "$s_cpu" "$t_cpu")" "$(seg "$s_ram" "$t_ram")" \

@@ -64,7 +64,8 @@ EOF
 }
 
 probe() { # args...  (uses the sandbox)
-  PATH="$BIN:$PATH" TMPDIR="$WORK/env/tmp" PRESSURE_PROC_ROOT="$WORK/env/proc" NO_COLOR="${PCOLOR-1}" sh "$PROBE" "$@"
+  PATH="$BIN:$PATH" TMPDIR="$WORK/env/tmp" PRESSURE_PROC_ROOT="$WORK/env/proc" \
+    PRESSURE_LOADLOG="${LOADLOG-$WORK/env/loadlog.jsonl}" NO_COLOR="${PCOLOR-1}" sh "$PROBE" "$@"
 }
 jf() { printf '%s' "$1" | jq -r "$2"; }
 
@@ -282,6 +283,49 @@ a=$(cd "$WORK/env/a" && probe --json)
 DISKKB=1048576; write_stubs
 b=$(cd "$WORK/env/b" && probe --json)
 eq "another folder inside 4 s reads its own disk" 1.0 "$(jf "$b" .disk_free_gb)"
+
+echo "== macOS: sustained swap-outs from the loadlog (RED trigger) =="
+# writes N loadlog lines with the given swap-out rates (page[1], pages per second) (oldest first), like loadlog.py's sample lines
+loadlog() {
+  : > "$WORK/env/loadlog.jsonl"
+  printf '{"t":"x","ev":"start"}\n' >> "$WORK/env/loadlog.jsonl"
+  for r in "$@"; do
+    printf '{"t":"x","cpu":55,"ram":[13900,16384],"page":[12.5,%s,null],"press":2,"load":[150.0,90.0,40.0]}\n' "$r" >> "$WORK/env/loadlog.jsonl"
+  done
+}
+mkenv; loadlog 0 0 0 0 0 0 0 0
+out=$(probe --json)
+eq "quiet log: level OK" OK "$(jf "$out" .level)"
+eq "quiet log: 0 of the last 8 samples swapping out" 0 "$(jf "$out" .swapout_samples)"
+mkenv; loadlog 0 150 0 0 0 0 0 800
+eq "two spikes in 8 samples: still OK" OK "$(jf "$(probe --json)" .level)"
+mkenv; loadlog 0 0 0 0 120 0 300 100
+eq "3 of 8 at 100/s or more: not sustained, OK" OK "$(jf "$(probe --json)" .level)"
+mkenv; loadlog 0 0 0 120 100 190 0 690
+out=$(probe --json)
+eq "4 of 8 at 100/s or more: RED" RED "$(jf "$out" .level)"
+eq "4 of 8 counted" 4 "$(jf "$out" .swapout_samples)"
+mkenv; loadlog 500 500 500 500 0 0 0 0 0 0 0 0
+eq "only the newest 8 samples count" OK "$(jf "$(probe --json)" .level)"
+mkenv; loadlog 0 0 0 120 100 190 0 690
+eq "threshold is tunable (swapout_red 1000)" OK "$(jf "$(MACHINE_PRESSURE_SWAPOUT_RED=1000 probe --json)" .level)"
+rm -f "$WORK/env/tmp/"machine-pressure-*.cache
+eq "count is tunable (swapout_samples 5)" OK "$(jf "$(MACHINE_PRESSURE_SWAPOUT_SAMPLES=5 probe --json)" .level)"
+mkenv; loadlog 0 0 0 120 100 190 0 690; touch -t 202001010000 "$WORK/env/loadlog.jsonl"
+out=$(probe --json)
+eq "stale log (not written in 2 min): ignored, OK" OK "$(jf "$out" .level)"
+eq "stale log: swapout_samples null" null "$(jf "$out" .swapout_samples)"
+mkenv
+eq "no log file: fails open, OK" OK "$(jf "$(probe --json)" .level)"
+mkenv; printf 'garbage\n{"page":null}\n{"page":[1,"x",null]}\n' > "$WORK/env/loadlog.jsonl"
+eq "garbage log: OK" OK "$(jf "$(probe --json)" .level)"
+mkenv; OSNAME=Linux; write_stubs; loadlog 500 500 500 500 500 500 500 500
+printf 'cpu  100 0 100 800 0 0 0 0\ncpu0 100 0 100 800 0 0 0 0\n' > "$WORK/env/proc/stat"
+printf 'MemTotal: 16000000 kB\nMemAvailable: 8000000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n' > "$WORK/env/proc/meminfo"
+printf '0.50 0.40 0.30 1/100 1\n' > "$WORK/env/proc/loadavg"
+eq "linux ignores the loadlog (macOS only)" null "$(jf "$(probe --json)" .swapout_samples)"
+mkenv; loadlog 0 0 0 120 100 190 0 690
+eq "statusline level shows RED" "pressure RED" "$(probe --field level)"
 
 echo
 echo "probe: passed=$pass failed=$fail"
