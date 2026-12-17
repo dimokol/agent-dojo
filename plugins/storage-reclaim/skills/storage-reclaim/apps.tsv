@@ -2,6 +2,9 @@
 # and recheck.sh refuses to delete it. One per line: the folder (a name under ~/Library/Caches, or a ~ path),
 # a tab, the app bundle as it appears in the process path. A process started with --user-data-dir
 # (a test or agent browser) keeps its cache in that folder and does not count.
+# Windows rows: the folder as a %LOCALAPPDATA%, %APPDATA% or %USERPROFILE% path, a tab, the .exe name.
+# scan.ps1 and recheck.ps1 read only rows whose app ends in .exe; the macOS scripts never match them.
+# Electron apps (VS Code, Slack, Discord) need no row on Windows: the scan holds their caches by process name.
 BraveSoftware	Brave Browser.app
 Google	Google Chrome.app
 Microsoft Edge	Microsoft Edge.app
@@ -14,3 +17,10 @@ com.apple.Safari	Safari.app
 com.microsoft.VSCode	Visual Studio Code.app
 com.tinyspeck.slackmacgap	Slack.app
 com.spotify.client	Spotify.app
+%LOCALAPPDATA%\Google\Chrome\User Data	chrome.exe
+%LOCALAPPDATA%\Microsoft\Edge\User Data	msedge.exe
+%LOCALAPPDATA%\BraveSoftware\Brave-Browser\User Data	brave.exe
+%LOCALAPPDATA%\Vivaldi\User Data	vivaldi.exe
+%APPDATA%\Opera Software	opera.exe
+%LOCALAPPDATA%\Mozilla\Firefox	firefox.exe
+%LOCALAPPDATA%\Spotify	Spotify.exe

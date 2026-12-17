@@ -4,6 +4,7 @@
 $ErrorActionPreference = 'Continue'
 $scan = Join-Path $PSScriptRoot '..\skills\storage-reclaim\scripts\scan.ps1'
 $script:fail = 0
+$HOST_EXE = (Get-Process -Id $PID).Path   # the scripts run under whichever PowerShell runs this file
 function Check([string]$name, [bool]$ok) { if ($ok) { "ok   $name" } else { "FAIL $name"; $script:fail = 1 } }
 
 if (-not (Get-Command git -ErrorAction SilentlyContinue)) { 'git not installed, skipping'; exit 0 }
@@ -87,6 +88,20 @@ Txt "$E\extensions.json" '[{"identifier":{"id":"pub.ext"},"relativeLocation":"pu
 # An archive that may be the only copy, and a "photo" far too big for one.
 MB "$U\Downloads\photos.zip" 101
 MB "$U\Downloads\IMG_0001.jpg" 3
+# uv's cache is one folder however it's spelled; a tool's plain Cache folder isn't an Electron app.
+MB "$L\uv\cache\archive-v0\x" 1; G init -q "$L\uv\cache\git-v0\checkouts\abc"
+MB "$L\toolx\Cache\blob" 25
+MB "$A\FakeElectron\Cache\Cache_Data\data_1" 25; Txt "$A\FakeElectron\Local State" '{}'
+# Edge keeps GrShaderCache and ShaderCache in User Data itself; they aren't profiles.
+MB "$L\Microsoft\Edge\User Data\ShaderCache\Cache\x" 1; MB "$L\Microsoft\Edge\User Data\Default\Cache\y" 1
+Txt "$L\Microsoft\Edge\User Data\Default\Preferences" '{}'
+# Tool data that belongs to installed dev tools, not a leftover app.
+MB "$L\ms-playwright-mcp\mcp-chrome-1\x" 1; MB "$L\NuGet\v3-cache\x" 1
+# A cache whose app (apps.tsv) runs, one whose app runs only as a test browser, and an agent CLI's repo.
+MB "$L\fakeb-updater\blob" 2; MB "$L\fakec-updater\blob" 2
+NodeProject "$D\agentproj"
+New-Item -ItemType Directory -Force -Path "$fake\bin" | Out-Null
+foreach ($n in 'fakeb', 'fakec', 'claude') { Copy-Item -LiteralPath "$env:SystemRoot\System32\cmd.exe" "$fake\bin\$n.exe" }
 
 # Everything old enough to count as idle.
 Get-ChildItem -LiteralPath $fake -Recurse -Force -ErrorAction SilentlyContinue | Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } | ForEach-Object { try { $_.LastWriteTime = $old } catch { } }
@@ -94,19 +109,23 @@ MB "$A\Nextcloud\Nextcloud-2.0.0-x64.msi" 2   # this week's: may be mid-install
 
 $conf = "$U\.config\storage-reclaim"; New-Item -ItemType Directory -Force -Path $conf | Out-Null
 [IO.File]::WriteAllLines("$conf\never-touch.txt", @("~\AppData\Local\keepme-updater`tthe user said keep", "~\Documents\private`toff limits"))
+[IO.File]::WriteAllLines("$conf\apps.tsv", @("%LOCALAPPDATA%\fakeb-updater`tfakeb.exe", "%LOCALAPPDATA%\fakec-updater`tfakec.exe"))
 [IO.File]::WriteAllLines("$conf\decisions.tsv", @("date`tpath`tdecision`trecheck`tnote", "2026-01-01`t~\AppData\Local\foo-updater`tkeep`t2999-01-01`ttest"))
 
 # A process sitting in busy-app's root, and one named on a command line from the parent folder.
 $pids += (Start-Process powershell -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 300' -WorkingDirectory "$D\busy-app" -WindowStyle Hidden -PassThru).Id
 $pids += (Start-Process cmd -ArgumentList '/c', 'ping -n 300 127.0.0.1 >nul & rem app1\server.py' -WorkingDirectory "$D\ws" -WindowStyle Hidden -PassThru).Id
+$pids += (Start-Process "$fake\bin\fakeb.exe" -ArgumentList '/c', 'ping -n 300 127.0.0.1 >nul' -WorkingDirectory $fake -WindowStyle Hidden -PassThru).Id
+$pids += (Start-Process "$fake\bin\fakec.exe" -ArgumentList '/c', 'ping -n 300 127.0.0.1 >nul & rem --user-data-dir=x' -WorkingDirectory $fake -WindowStyle Hidden -PassThru).Id
+$pids += (Start-Process "$fake\bin\claude.exe" -ArgumentList '/k' -WorkingDirectory "$D\agentproj" -WindowStyle Hidden -PassThru).Id
 Start-Sleep -Milliseconds 800
 
-# Files only: folder timestamps move on their own. PowerShell writes its module cache and a policy
+# Files only: folder timestamps move on their own. PowerShell writes its module cache (pwsh its startup data) and a policy
 # test file under the (fake) LOCALAPPDATA and TEMP; those are the shell, not the scan.
-function Snapshot { Get-ChildItem -LiteralPath $fake -Recurse -Force -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notlike "$U\.config*" -and $_.FullName -notlike "$L\Microsoft\Windows\*" -and $_.Name -notlike '__PSScriptPolicyTest*' } | ForEach-Object { "$($_.FullName)|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" } | Sort-Object }
+function Snapshot { Get-ChildItem -LiteralPath $fake -Recurse -Force -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notlike "$U\.config*" -and $_.FullName -notlike "$L\Microsoft\Windows\*" -and $_.FullName -notlike "$L\Microsoft\PowerShell\*" -and $_.Name -notlike '__PSScriptPolicyTest*' } | ForEach-Object { "$($_.FullName)|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" } | Sort-Object }
 $before = Snapshot
 
-function Run([hashtable]$extra) {
+function Run([hashtable]$extra, [string]$script = $scan, [string[]]$argv = @()) {
     $save = @{}
     $vars = @{ USERPROFILE = $U; APPDATA = $A; LOCALAPPDATA = $L; TEMP = "$L\Temp"; TMP = "$L\Temp"; XDG_CONFIG_HOME = $null; CLAUDE_CONFIG_DIR = $null; CODEX_HOME = $null
                OneDrive = $null; OneDriveCommercial = $null; OneDriveConsumer = $null; PLAYWRIGHT_BROWSERS_PATH = $null; npm_config_cache = "$L\npm-cache"; PIP_CACHE_DIR = $null
@@ -114,7 +133,7 @@ function Run([hashtable]$extra) {
                STORAGE_RECLAIM_LOCK_DIR = '.locks'; STORAGE_RECLAIM_WORKTREE_SUFFIX = '-worktrees'; STORAGE_RECLAIM_METADATA_ONLY = $null }
     if ($extra) { foreach ($k in $extra.Keys) { $vars[$k] = $extra[$k] } }
     foreach ($k in $vars.Keys) { $save[$k] = [Environment]::GetEnvironmentVariable($k); [Environment]::SetEnvironmentVariable($k, $vars[$k]) }
-    $o = (& powershell -NoProfile -File $scan 2>&1 | Out-String)   # inherits the caller's execution policy
+    $o = (& $HOST_EXE -NoProfile -File $script @argv 2>&1 | Out-String)   # inherits the caller's execution policy
     $script:status = $LASTEXITCODE
     foreach ($k in $save.Keys) { [Environment]::SetEnvironmentVariable($k, $save[$k]) }
     return $o
@@ -169,7 +188,8 @@ Check 'no action uses Remove-Item -Recurse on a folder' (-not ($out -match "Remo
 
 Check 'playwright browser builds get a row' ([bool](IdOf 'ms-playwright: 1 browser build'))
 Check 'the MCP login profile is never in an action' (-not (Has 'mcp-chrome-profile"'))
-Check 'browser caches get a row' ([bool](IdOf 'Chrome caches'))
+# apps.tsv's template rows always count, so a real Chrome running on the test machine holds the row.
+Check 'browser caches get a row' ([bool](IdOf 'Chrome caches') -or (Has '[Chrome is running]'))
 Check 'browser cookies are never in an action' (-not ($out -match 'Network\\Cookies'))
 Check 'npm cache gets a regrows row' ([bool](IdOf '_cacache'))
 Check 'never-touch path is not proposed' (-not ($out -match 'rd /s /q "[^"]*keepme-updater'))
@@ -185,6 +205,17 @@ Check 'an archive never gets an ID' (-not (IdOf 'photos.zip'))
 Check 'an oversized photo is flagged, never an ID' ((Has 'IMG_0001.jpg  [too big for its type') -and -not (IdOf 'IMG_0001'))
 Check 'needs a look counts both' (Has 'needs a look: 2 files')
 Check 'prints the survey-only footer' (Has 'nothing deleted')
+Check 'uv cache is one row, however it is spelled' (@(($out -split "`r?`n") | Where-Object { $_ -match '(?i)uv\\cache' -and $_ -notmatch '^Q\d+\t' }).Count -eq 1)
+Check "a tool's plain Cache folder is not an Electron app" (-not ($out -match "(Q\d+\t|\[).*toolx"))
+Check 'an Electron app with a Chromium profile gets a row' ([bool](IdOf 'FakeElectron app caches'))
+Check "Edge's ShaderCache is not a profile (no nested rows)" (-not (Has 'ShaderCache\Cache'))
+Check 'Edge profile caches get a row' ([bool](IdOf 'Edge caches'))
+Check 'dev tool data is not a leftover' (-not ($out -match '\\(ms-playwright-mcp|NuGet)\r?\n'))
+Check "a cache whose app runs (apps.tsv) is held" ((Has 'fakeb-updater  [fakeb is running]') -and -not ($out -match "Q\d+\t.*fakeb-updater"))
+Check 'a test browser on its own --user-data-dir does not hold the cache' ($out -match "Q\d+\t.*fakec-updater")
+Check "an agent CLI's cwd doesn't hold a repo's build output" ([bool](IdOf 'agentproj'))
+$fixed = @([IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq 'Fixed' -and $_.IsReady } | ForEach-Object { $_.Name.TrimEnd('\') })
+Check 'QUICK WINS names free space on every fixed drive' (-not ($fixed | Where-Object { -not ($out.Split("`n")[0]).Contains("$_ ") }))
 Check 'fake profile unchanged outside the keep-lists (nothing deleted)' (($before -join "`n") -eq ($after -join "`n"))
 
 # metadata_only: proving the worktree's .env matches means reading it, so the worktree is held.
@@ -196,7 +227,7 @@ Check 'metadata_only holds a worktree it cannot compare' (-not (IdOf 'worktree ~
 # First run without keep-lists copies the templates.
 Remove-Item -LiteralPath $conf -Recurse -Force
 $null = Run @{}
-Check 'first run copies the keep-list templates' ((Test-Path -LiteralPath "$conf\never-touch.txt") -and (Test-Path -LiteralPath "$conf\decisions.tsv"))
+Check 'first run copies the keep-list templates' ((Test-Path -LiteralPath "$conf\never-touch.txt") -and (Test-Path -LiteralPath "$conf\decisions.tsv") -and (Test-Path -LiteralPath "$conf\apps.tsv"))
 Check 'never-touch template holds comments only' (-not (Get-Content -LiteralPath "$conf\never-touch.txt" | Where-Object { $_ -and -not $_.StartsWith('#') }))
 
 foreach ($p in $pids) { & taskkill /PID $p /T /F 2>&1 | Out-Null }

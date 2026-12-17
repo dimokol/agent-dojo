@@ -230,13 +230,36 @@ function NOf([int]$n, [string]$what) { if ($n -eq 1) { return "1 $what" } return
 function Q([string]$s) { return "'" + $s.Replace("'", "''") + "'" }
 
 $ROOTS = @()
-if ($rootsCfg) { $rootList = $rootsCfg -split ';' } else { $rootList = 'Documents', 'Projects', 'code', 'Developer', 'src', 'source\repos' | ForEach-Object { "$H\$_" } }
+# Default roots: the usual folders in the home folder, plus top-level folders on the system drive
+# that hold a git repo at most two levels down (C:\code, C:\work\app). Windows folders, program
+# folders and Users are never roots. project_roots replaces all of it; absolute paths work there.
+$NOT_ROOTS = '^(Windows|Program Files.*|ProgramData|Users|PerfLogs|Recovery|System Volume Information|\$.*|inetpub|Intel|AMD|NVIDIA|Drivers|OneDriveTemp|msys64|cygwin64|cygwin|MSOCache|Config\.Msi|Documents and Settings|tools|vcpkg|Python\d*|tmp|temp)$'
+function HasRepo([string]$dir) {
+    if (Test-Path -LiteralPath "$dir\.git") { return $true }
+    foreach ($a in Get-ChildItem -LiteralPath $dir -Directory -Force -ErrorAction SilentlyContinue | Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) }) {
+        if (Test-Path -LiteralPath "$($a.FullName)\.git") { return $true }
+        foreach ($b in Get-ChildItem -LiteralPath $a.FullName -Directory -Force -ErrorAction SilentlyContinue | Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) }) {
+            if (Test-Path -LiteralPath "$($b.FullName)\.git") { return $true }
+        }
+    }
+    return $false
+}
+if ($rootsCfg) { $rootList = $rootsCfg -split ';' } else {
+    $rootList = @('Documents', 'Projects', 'code', 'Developer', 'src', 'source\repos' | ForEach-Object { "$H\$_" })
+    $sysRoot = "$($env:SystemDrive)\"
+    foreach ($d in Get-ChildItem -LiteralPath $sysRoot -Directory -Force -ErrorAction SilentlyContinue) {
+        if ($d.Name -match $NOT_ROOTS -or ($d.Attributes -band [IO.FileAttributes]::ReparsePoint) -or ($d.Attributes -band [IO.FileAttributes]::Hidden)) { continue }
+        if (HasRepo $d.FullName) { $rootList += $d.FullName }
+    }
+}
 foreach ($r in $rootList) { $r = Full $r.Trim(); if ($r -and (Test-Path -LiteralPath $r -PathType Container) -and ($ROOTS -notcontains $r)) { $ROOTS += $r } }
+# A root inside another root would be walked twice.
+$ROOTS = @($ROOTS | Where-Object { $r = $_; -not ($ROOTS | Where-Object { $_ -ne $r -and (Under $r $_) }) })
 
 $skill = Split-Path -Parent $PSScriptRoot
 $conf = if ($env:XDG_CONFIG_HOME) { Join-Path $env:XDG_CONFIG_HOME 'storage-reclaim' } else { "$H\.config\storage-reclaim" }
 New-Item -ItemType Directory -Force -Path $conf | Out-Null
-foreach ($f in 'never-touch.txt', 'decisions.tsv') { if (-not (Test-Path -LiteralPath "$conf\$f")) { Copy-Item -LiteralPath "$skill\$f" -Destination "$conf\$f" } }
+foreach ($f in 'never-touch.txt', 'decisions.tsv', 'apps.tsv') { if (-not (Test-Path -LiteralPath "$conf\$f")) { Copy-Item -LiteralPath "$skill\$f" -Destination "$conf\$f" } }
 
 $now = Get-Date
 $today = $now.ToString('yyyy-MM-dd')
@@ -291,8 +314,14 @@ if ($LOCK_DIR -and $ROOTS) {
 $procs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
 $alive = @{}; foreach ($p in $procs) { $alive[[int]$p.ProcessId] = $p }
 $dbText = (($procs | ForEach-Object { "$($_.CommandLine)`n$($_.ExecutablePath)" }) -join "`n").ToLowerInvariant()
+# Agent CLIs (claude, codex) and the shells they start sit at a repo root all day: their cwd
+# doesn't make the repo's build output in use. Their command lines still count.
+$AGENT = @{}
+foreach ($p in $procs) { if ($p.Name -match '^(claude|codex)(\.exe)?$' -or "$($p.CommandLine)" -match '[\\/]codex(\.js)?"?(\s|$)') { $AGENT[[int]$p.ProcessId] = 1 } }
+$CLI = @($AGENT.Keys)   # only shells an agent CLI started itself, not their children
+foreach ($p in $procs) { if ($CLI -contains [int]$p.ParentProcessId -and $p.Name -match '^(bash|sh|zsh|cmd|powershell|pwsh)\.exe$') { $AGENT[[int]$p.ProcessId] = 1 } }
 $CWDS = @(); $PCWD = @{}
-foreach ($p in $procs) { $c = [SRScan]::Cwd([int]$p.ProcessId); if ($c) { $PCWD[[int]$p.ProcessId] = $c; $CWDS += $c } }
+foreach ($p in $procs) { $c = [SRScan]::Cwd([int]$p.ProcessId); if ($c) { $PCWD[[int]$p.ProcessId] = $c; if (-not $AGENT.ContainsKey([int]$p.ProcessId)) { $CWDS += $c } } }
 $CWDS = @($CWDS | Select-Object -Unique)
 # Paths named on command lines, relative ones resolved against the process's cwd: a dev server
 # started from a parent folder (python app1\server.py) is inside app1.
@@ -331,17 +360,55 @@ function WhyHeld([string]$p, [string]$top) {
     return $null
 }
 
+# Caches an app keeps using while it runs (apps.tsv): held while the app runs, even with no file
+# open. Windows rows name an .exe; the template's rows always count, so an older copy of the
+# keep-list still covers the browsers. A browser started with --user-data-dir (a test or agent
+# browser) keeps its cache in that folder and does not count.
+$APPDIR = @(); $APPEXE = @()
+foreach ($file in "$skill\apps.tsv", "$conf\apps.tsv") {
+    foreach ($ln in ReadList $file) {
+        $c = $ln -split "`t"
+        if ($c.Count -lt 2 -or $c[1] -notmatch '\.exe$') { continue }
+        $dir = Full ([Environment]::ExpandEnvironmentVariables(($c[0] -replace '%USERPROFILE%', $H -replace '%LOCALAPPDATA%', $env:LOCALAPPDATA -replace '%APPDATA%', $env:APPDATA)))
+        if ($dir) { $APPDIR += $dir; $APPEXE += $c[1].Trim() }
+    }
+}
+function AppRunning([string]$path) {
+    for ($i = 0; $i -lt $APPDIR.Count; $i++) {
+        if (-not ((Under $path $APPDIR[$i]) -or (Under $APPDIR[$i] $path))) { continue }
+        foreach ($p in $procs) {
+            if ($p.Name -ieq $APPEXE[$i] -and "$($p.CommandLine)" -notmatch '--user-data-dir') { return [IO.Path]::GetFileNameWithoutExtension($APPEXE[$i]) }
+        }
+    }
+    return $null
+}
+
 $MEMO = @{}
 function Bytes([string]$p) { if (-not $MEMO.ContainsKey($p)) { $MEMO[$p] = [SRScan]::Measure($p, $null) }; return $MEMO[$p][0] }
 function Newest([string]$p) { if (-not $MEMO.ContainsKey($p)) { $MEMO[$p] = [SRScan]::Measure($p, $null) }; $t = $MEMO[$p][1]; if ($t) { return [DateTime]::new($t, [DateTimeKind]::Utc).ToLocalTime() } return $null }
 $HELD = New-Object Collections.ArrayList
 $CANDS = New-Object Collections.ArrayList
+# Every path already in a row or held. Windows paths are case-insensitive: uv\cache and uv\Cache are
+# one folder, and a folder inside one already counted would be counted twice.
+$CLAIMED = New-Object Collections.Generic.HashSet[string] ([StringComparer]::OrdinalIgnoreCase)
+function InSet([string]$p, $set, [bool]$self = $true) {   # p, or a folder above it, is in set
+    $x = if ($self) { $p } else { [IO.Path]::GetDirectoryName($p) }
+    while ($x) { if ($set.Contains($x.TrimEnd('\'))) { return $true }; $x = [IO.Path]::GetDirectoryName($x) }
+    return $false
+}
+function Claimed([string]$p) { return (InSet $p $CLAIMED) }
+function Hold([string]$why, [string]$p) {
+    if (Claimed $p) { return }
+    [void]$CLAIMED.Add($p); [void]$HELD.Add([pscustomobject]@{ Why = $why; Bytes = (Bytes $p); Path = (Tilde $p) })
+}
 function Sift([string]$top, [string[]]$paths) {
     $free = @()
     foreach ($p in $paths) {
         if (-not $p) { continue }
+        if (Claimed $p) { continue }
         $why = WhyHeld $p $top
-        if ($why) { [void]$HELD.Add([pscustomobject]@{ Why = $why; Bytes = (Bytes $p); Path = (Tilde $p) }) } else { $free += $p }
+        if (-not $why) { $app = AppRunning $p; if ($app) { $why = "$app is running" } }
+        if ($why) { Hold $why $p } else { $free += $p }
     }
     return , $free
 }
@@ -353,6 +420,11 @@ function RmAction([string[]]$paths) {
     }) -join '; ')
 }
 function Cand([string]$back, [string]$cls, [int]$rec, [string]$what, [string]$action, [double]$bytes, [string[]]$paths) {
+    $mine = New-Object Collections.Generic.HashSet[string] ([StringComparer]::OrdinalIgnoreCase); foreach ($p in $paths) { [void]$mine.Add($p) }
+    $keep = @(foreach ($p in $mine) { if (-not (Claimed $p) -and -not (InSet $p $mine $false)) { $p } })
+    if (-not $keep.Count) { return }
+    if ($keep.Count -ne $paths.Count) { $paths = $keep; $bytes = -1 }
+    foreach ($p in $paths) { [void]$CLAIMED.Add($p) }
     if ($bytes -lt 0) { $bytes = 0; foreach ($p in $paths) { $bytes += (Bytes $p) } }
     if ($action -eq 'rm') { $action = RmAction $paths }
     $drive = [IO.Path]::GetPathRoot($paths[0]).TrimEnd('\')
@@ -507,7 +579,7 @@ foreach ($repo in $repos) {
                     $mtext = if (-not $online) { 'unknown' } elseif ($merged -eq 2) { 'yes (squash)' } elseif ($merged) { 'yes' } else { 'no' }
                     $otext = if (-not $online) { 'unknown' } elseif ($on) { 'yes' } else { 'no' }
                     $wtRows += [pscustomobject]@{ B = $size; Line = "$(GB $size) GB  $(Tilde $wt)  [$(if ($br) { $br } else { 'detached' }), $dirty dirty, $unpushed unpushed, on origin: $otext, merged: $mtext, local-only files: $lo$how]$flag" }
-                    if ($lock) { [void]$HELD.Add([pscustomobject]@{ Why = 'locked worktree'; Bytes = $size; Path = (Tilde $wt) }) }
+                    if ($lock) { Hold 'locked worktree' $wt }
                     elseif (-not $flag -and "$dirty" -eq '0' -and "$lo" -eq '0' -and ($on -or $merged)) {
                         $free = Sift $wt @($wt)
                         if ($free.Count) {
@@ -670,31 +742,37 @@ foreach ($pw in @($env:PLAYWRIGHT_BROWSERS_PATH, "$L\ms-playwright", "$H\.cache\
     $f = Sift '' $bins; if ($f.Count) { Cand 'download' 'Q' 1 "$(Tilde $pw): $(NOf $f.Count 'browser build')" 'rm' -1 $f }
 }
 $CACHE_NAMES = @('Cache', 'Code Cache', 'GPUCache', 'DawnCache', 'DawnGraphiteCache', 'DawnWebGPUCache', 'GrShaderCache', 'ShaderCache', 'Service Worker\CacheStorage')
-$browsers = [ordered]@{ 'Chrome' = @("$L\Google\Chrome\User Data", 'chrome'); 'Edge' = @("$L\Microsoft\Edge\User Data", 'msedge'); 'Brave' = @("$L\BraveSoftware\Brave-Browser\User Data", 'brave')
-                        'Vivaldi' = @("$L\Vivaldi\User Data", 'vivaldi'); 'Opera' = @("$A\Opera Software\Opera Stable", 'opera'); 'Arc' = @("$L\Packages\TheBrowserCompany.Arc_ttt1ap7aakyb4\LocalCache\Local\Arc\User Data", 'arc') }
+# Where each browser keeps its profiles. Whether it runs comes from apps.tsv.
+$browsers = [ordered]@{ 'Chrome' = "$L\Google\Chrome\User Data"; 'Edge' = "$L\Microsoft\Edge\User Data"; 'Brave' = "$L\BraveSoftware\Brave-Browser\User Data"
+                        'Vivaldi' = "$L\Vivaldi\User Data"; 'Opera' = "$A\Opera Software\Opera Stable"; 'Arc' = "$L\Packages\TheBrowserCompany.Arc_ttt1ap7aakyb4\LocalCache\Local\Arc\User Data" }
 $running = @{}; foreach ($p in $procs) { $running[([IO.Path]::GetFileNameWithoutExtension("$($p.Name)")).ToLowerInvariant()] = 1 }
 function Norm([string]$s) { return ($s.ToLowerInvariant() -replace '[^a-z0-9]', '') }
 $runN = New-Object Collections.Generic.HashSet[string]; foreach ($k in $running.Keys) { [void]$runN.Add((Norm $k)) }
 foreach ($bn in $browsers.Keys) {
-    $ud = $browsers[$bn][0]; if (-not (Test-Path -LiteralPath $ud)) { continue }
-    $dirs = @(); foreach ($prof in @($ud) + @(Get-ChildItem -LiteralPath $ud -Directory -ErrorAction SilentlyContinue | ForEach-Object FullName)) { foreach ($cn in $CACHE_NAMES) { if (Test-Path -LiteralPath "$prof\$cn") { $dirs += "$prof\$cn" } } }
+    $ud = $browsers[$bn]; if (-not (Test-Path -LiteralPath $ud)) { continue }
+    # Profiles are Default, Profile N and the like, each with a Preferences file. User Data also holds
+    # GrShaderCache and ShaderCache itself: those are caches, not profiles to look inside.
+    $profs = @(Get-ChildItem -LiteralPath $ud -Directory -ErrorAction SilentlyContinue | Where-Object { $CACHE_NAMES -notcontains $_.Name -and ($_.Name -match '^(Default|Profile \d+|Guest Profile|System Profile)$' -or (Test-Path -LiteralPath "$($_.FullName)\Preferences" -PathType Leaf)) } | ForEach-Object FullName)
+    $dirs = @(); foreach ($prof in @($ud) + $profs) { foreach ($cn in $CACHE_NAMES) { if (Test-Path -LiteralPath "$prof\$cn") { $dirs += "$prof\$cn" } } }
     if (-not $dirs) { continue }
-    if ($running.ContainsKey($browsers[$bn][1])) { foreach ($x in $dirs) { [void]$HELD.Add([pscustomobject]@{ Why = "$bn is running"; Bytes = (Bytes $x); Path = (Tilde $x) }) }; continue }
     $f = Sift '' $dirs; if ($f.Count) { Cand 'regrows' 'Q' 1 "$bn caches (logins and history stay)" 'rm' -1 $f }
 }
 # Electron apps keep the same cache folders in their AppData folder.
 foreach ($app in @(Get-ChildItem -LiteralPath $A, $L -Directory -ErrorAction SilentlyContinue)) {
     if ($app.FullName -match '\\(Google|Microsoft|BraveSoftware|Vivaldi|Opera Software|Packages|Temp)$') { continue }
-    $dirs = @(foreach ($cn in $CACHE_NAMES) { foreach ($cand in "$($app.FullName)\$cn", "$($app.FullName)\Default\$cn", "$($app.FullName)\Browser\$cn") { if (Test-Path -LiteralPath $cand) { $cand } } })
+    # Only a Chromium-shaped folder is an Electron app: a plain Cache folder (uv\cache, pip\cache) is a
+    # tool's own cache, handled above or not at all.
+    $base = @(foreach ($b0 in $app.FullName, "$($app.FullName)\Default", "$($app.FullName)\Browser") { if ((Test-Path -LiteralPath "$b0\Local State") -or (Test-Path -LiteralPath "$b0\Preferences" -PathType Leaf) -or (Test-Path -LiteralPath "$b0\GPUCache") -or (Test-Path -LiteralPath "$b0\Code Cache")) { $b0 } })
+    if (-not $base) { continue }
+    $dirs = @(foreach ($cn in $CACHE_NAMES) { foreach ($b0 in $base) { $cand = "$b0\$cn"; if ((Test-Path -LiteralPath $cand) -and -not (Claimed $cand)) { $cand } } })
     if (-not $dirs) { continue }
     $b = 0; foreach ($x in $dirs) { $b += (Bytes $x) }
     if ($b -lt 20MB) { continue }
-    if ($runN.Contains((Norm $app.Name))) { foreach ($x in $dirs) { [void]$HELD.Add([pscustomobject]@{ Why = "$($app.Name) is running"; Bytes = (Bytes $x); Path = (Tilde $x) }) }; continue }
+    if ($runN.Contains((Norm $app.Name))) { foreach ($x in $dirs) { Hold "$($app.Name) is running" $x }; continue }
     $f = Sift '' $dirs; if ($f.Count) { Cand 'regrows' 'Q' 1 "$($app.Name) app caches (close it first; logins stay)" 'rm' -1 $f }
 }
 $sp = "$L\Spotify\Data"
-if ((Test-Path -LiteralPath $sp) -and $running.ContainsKey('spotify')) { foreach ($x in @($sp)) { [void]$HELD.Add([pscustomobject]@{ Why = 'Spotify is running'; Bytes = (Bytes $x); Path = (Tilde $x) }) } }
-elseif (Test-Path -LiteralPath $sp) { $f = Sift '' @(Get-ChildItem -LiteralPath $sp -Force -ErrorAction SilentlyContinue | ForEach-Object FullName); if ($f.Count) { Cand 'regrows' 'Q' 1 'Spotify streaming cache (cap it: see windows.md)' 'rm' -1 $f } }
+if (Test-Path -LiteralPath $sp) { $f = Sift '' @(Get-ChildItem -LiteralPath $sp -Force -ErrorAction SilentlyContinue | ForEach-Object FullName); if ($f.Count) { Cand 'regrows' 'Q' 1 'Spotify streaming cache (cap it: see windows.md)' 'rm' -1 $f } }
 
 # Machine-wide: needs an elevated PowerShell. Never in rec.
 $pd = $env:ProgramData; $win = $env:SystemRoot
@@ -742,6 +820,8 @@ if ($rb -gt 0) { Say "Recycle Bin: $(GB $rb) GB (the user's deleted files: empty
 # WSL distros and Docker disks grow and never shrink on their own.
 foreach ($k in Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss' -ErrorAction SilentlyContinue) {
     $pp = Get-ItemProperty $k.PSPath
+    # Docker Desktop registers its own distros; its disks get the Docker line below, not this one.
+    if (Under (Full ($pp.BasePath -replace '^\\\\\?\\', '')) "$L\Docker") { continue }
     $vh = Get-ChildItem -LiteralPath (Full ($pp.BasePath -replace '^\\\\\?\\', '')) -Filter '*.vhdx' -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($vh) { Say ("{0} GB  WSL distro {1}: {2}  (wsl --unregister deletes everything inside it: ask)" -f (GB $vh.Length), $pp.DistributionName, (Tilde $vh.FullName)) }
 }
@@ -766,14 +846,20 @@ $apps = @(Get-ItemProperty $unk -ErrorAction SilentlyContinue | Where-Object Dis
 foreach ($ap in $apps) { foreach ($v in $ap.DisplayName, $ap.Publisher, $ap.InstallLocation, $ap.DisplayIcon, $ap.UninstallString, $ap.PSChildName) { if ($v) { $hay.Add("$v") } } }
 foreach ($s in Get-CimInstance Win32_Service -ErrorAction SilentlyContinue) { $hay.Add("$($s.Name) $($s.DisplayName) $($s.PathName)") }
 foreach ($p in $procs) { if ($p.ExecutablePath) { $hay.Add($p.ExecutablePath) } }
-foreach ($x in Get-AppxPackage -ErrorAction SilentlyContinue) { $hay.Add("$($x.Name) $($x.Publisher)") }
+# PowerShell 7 can't load the Appx module without a Windows PowerShell session; the package folders
+# under LocalAppData name the same apps.
+$appx = @(); try { $appx = @(Get-AppxPackage -ErrorAction Stop | ForEach-Object { "$($_.Name) $($_.Publisher)" }) } catch { }
+if (-not $appx) { $appx = @(Get-ChildItem -LiteralPath "$L\Packages" -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.Name -replace '_[a-z0-9]{13}$', '' }) }
+foreach ($x in $appx) { $hay.Add($x) }
 # Drivers leave app-data folders too (fingerprint readers, audio enhancers), with no uninstall entry.
 foreach ($x in Get-CimInstance Win32_PnPSignedDriver -ErrorAction SilentlyContinue) { $hay.Add("$($x.Manufacturer) $($x.DriverProviderName) $($x.DeviceName)") }
+# Tools on PATH (dotnet, node, git) keep data folders under their own names.
+foreach ($pd0 in "$env:PATH" -split ';' | Where-Object { $_ -and -not (Under (Full $_) $win) } | Select-Object -Unique) { foreach ($x in Get-ChildItem -LiteralPath $pd0 -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.exe', '.cmd' }) { $hay.Add($x.BaseName) } }
 foreach ($lnk in Get-ChildItem "$A\Microsoft\Windows\Start Menu", "$pd\Microsoft\Windows\Start Menu" -Recurse -Filter '*.lnk' -ErrorAction SilentlyContinue) { $hay.Add($lnk.BaseName) }
 $hayN = ($hay | ForEach-Object { Norm $_ }) -join '|'
 $hayTok = New-Object Collections.Generic.HashSet[string]
 foreach ($s in $hay) { foreach ($t in ($s.ToLowerInvariant() -split '[^a-z0-9]+')) { if ($t.Length -ge 4) { [void]$hayTok.Add($t) } } }
-$SYSNAMES = '^(Microsoft.*|Windows.*|Packages|Temp|Comms|ConnectedDevicesPlatform|D3DSCache|PlaceholderTileLogoFolder|Publishers|VirtualStore|CrashDumps|Programs|Package Cache|Application Data|Desktop|Documents|Start Menu|Templates|regid\..*|USOShared|USOPrivate|SoftwareDistribution|ssh|Common Files|ModifiableWindowsApps|WindowsApps|Internet Explorer|Reference Assemblies|MSBuild|dotnet|Uninstall Information|Microsoft\.NET|IsolatedStorage|History|Diagnostics|Media Player|Packages|PeerDistRepub|RUXIM|UpdateHealthTools|WinREAgent|SquirrelTemp|speech|ToastNotificationManagerCompat|npm|npm-cache|pip|node-gyp|nvm|fnm.*|Yarn|pnpm|uv|cache|.*-updater|LocalLow|GitHub CLI|Programs|boost_interprocess|Logs?|Crashpad)$'
+$SYSNAMES = '^(Microsoft.*|Windows.*|Packages|Temp|Comms|ConnectedDevicesPlatform|D3DSCache|PlaceholderTileLogoFolder|Publishers|VirtualStore|CrashDumps|Programs|Package Cache|Application Data|Desktop|Documents|Start Menu|Templates|regid\..*|USOShared|USOPrivate|SoftwareDistribution|ssh|Common Files|ModifiableWindowsApps|WindowsApps|Internet Explorer|Reference Assemblies|MSBuild|dotnet|Uninstall Information|Microsoft\.NET|IsolatedStorage|History|Diagnostics|Media Player|Packages|PeerDistRepub|RUXIM|UpdateHealthTools|WinREAgent|SquirrelTemp|speech|ToastNotificationManagerCompat|npm|npm-cache|pip|node-gyp|nvm|fnm.*|Yarn|pnpm|uv|cache|.*-updater|LocalLow|GitHub CLI|Programs|boost_interprocess|Logs?|Crashpad|ms-playwright.*|puppeteer|NuGet|fontconfig|electron|electron-builder|deno|go-build|gopls|pnpm-cache|pnpm-state|typescript|\.?cache)$'
 $left = @()
 foreach ($root in @($A, $L, "$L\Programs", $pd, $env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }) {
     foreach ($d in Get-ChildItem -LiteralPath $root -Directory -Force -ErrorAction SilentlyContinue) {
@@ -861,7 +947,10 @@ foreach ($p in $devp) { $cl = ("$($p.CommandLine)" -replace '\s+', ' '); Say (" 
 $drives = @{}; foreach ($dv in [IO.DriveInfo]::GetDrives() | Where-Object { $_.IsReady }) { $drives[$dv.Name.TrimEnd('\').ToUpperInvariant()] = $dv.AvailableFreeSpace }
 $sd = $sysDrive.ToUpperInvariant()
 $shown = @($CANDS | Where-Object { $_.Bytes -ge $MIN } | Sort-Object Bytes -Descending | Select-Object -First $ROWS)
-$drvList = @($sd) + @($shown | ForEach-Object { $_.Drive.ToUpperInvariant() }) | Select-Object -Unique
+# Every fixed drive gets its free space here, the system drive first; only the system drive and
+# project roots are scanned, so a row on another drive means a project root lives there.
+$fixed = @([IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq 'Fixed' -and $_.IsReady } | ForEach-Object { $_.Name.TrimEnd('\').ToUpperInvariant() } | Sort-Object)
+$drvList = @($sd) + $fixed + @($shown | ForEach-Object { $_.Drive.ToUpperInvariant() }) | Select-Object -Unique
 "QUICK WINS $DOT " + (($drvList | Where-Object { $drives.ContainsKey($_) } | ForEach-Object { "$_ $(GB $drives[$_]) GB free" }) -join " $DOT ")
 $acts = New-Object Text.StringBuilder
 if (-not $shown) { "nothing over $($MIN / 1e6) MB to take right now" }
