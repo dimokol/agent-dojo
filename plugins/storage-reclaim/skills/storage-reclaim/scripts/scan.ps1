@@ -425,7 +425,8 @@ function Sift([string]$top, [string[]]$paths) {
     }
     return , $free
 }
-function RmAction([string[]]$paths) {
+function RmAction([string[]]$paths) { return ((RmCalls $paths) -join '; ') }
+function RmCalls([string[]]$paths) {
     # recheck.ps1 repeats the in-use check right before it deletes, removes a junction as a link
     # (never through it: pnpm's node_modules is junctions into the store) and prints what each freed.
     # A command line holds at most 32767 characters: a long list (old Temp items) becomes several calls.
@@ -435,7 +436,7 @@ function RmAction([string[]]$paths) {
         if ($cur.Length + $p.Length -gt 8000 -and $cur -ne $head) { $calls += $cur; $cur = $head }
         $cur += ' ' + (Q $p)
     }
-    return (@($calls) + $cur) -join '; '
+    return @($calls) + $cur
 }
 function Cand([string]$back, [string]$cls, [int]$rec, [string]$what, [string]$action, [double]$bytes, [string[]]$paths) {
     $mine = New-Object Collections.Generic.HashSet[string] ([StringComparer]::OrdinalIgnoreCase); foreach ($p in $paths) { [void]$mine.Add($p) }
@@ -608,7 +609,8 @@ foreach ($repo in $repos) {
                             # link go first, through recheck.ps1, which removes links as links.
                             $linkDirs = @($ign | Where-Object { $_ -like '!! *' } | ForEach-Object { "$wt\$(($_.Substring(3).Trim('"').TrimEnd('/')) -replace '/', '\')" } | Where-Object { (Test-Path -LiteralPath $_) -and [SRScan]::HasLink($_) })
                             $wtAct = "git -C $(Q $repo) worktree remove $(Q $wt)"
-                            if ($linkDirs) { $wtAct = "$(RmAction $linkDirs); if (`$LASTEXITCODE -eq 0) { $wtAct }" }
+                            # Every call's exit code counts: one HELD chunk keeps the worktree.
+                            if ($linkDirs) { $wtAct = '$held = 0; ' + ((RmCalls $linkDirs | ForEach-Object { "$_; if (`$LASTEXITCODE -ne 0) { `$held = 1 }" }) -join '; ') + "; if (`$held -eq 0) { $wtAct }" }
                             Cand 'git' 'Q' $rec "worktree $(Tilde $wt) ($(if ($merged) { 'merged' } else { 'on origin' }), clean)" $wtAct $size @($wt)
                         }
                     }

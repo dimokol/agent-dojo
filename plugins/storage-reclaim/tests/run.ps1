@@ -185,7 +185,7 @@ $w = IdOf 'worktree ~\Documents\repo-wt\merged'
 Check 'merged clean worktree gets a git row' ([bool]$w)
 Check 'worktree row is labelled git' ((Row 'repo-wt\merged') -match ' git ')
 Check 'worktree action is git worktree remove' (Has "git -C '$D\repo' worktree remove '$D\repo-wt\merged'")
-Check 'a worktree holding a junction loses it as a link before git worktree remove' ($out -match [regex]::Escape("recheck.ps1' -Rm '$D\repo-wt\merged\node_modules'; if (`$LASTEXITCODE -eq 0) { git -C '$D\repo' worktree remove '$D\repo-wt\merged' }"))
+Check 'a worktree holding a junction loses it as a link before git worktree remove' ($out -match [regex]::Escape("recheck.ps1' -Rm '$D\repo-wt\merged\node_modules'; if (`$LASTEXITCODE -ne 0) { `$held = 1 }; if (`$held -eq 0) { git -C '$D\repo' worktree remove '$D\repo-wt\merged' }"))
 Check 'worktree whose .env differs is not proposed' (-not (IdOf 'repo-wt\envdiff'))
 Check 'envdiff shows 1 local-only file' ($out -match [regex]::Escape('repo-wt\envdiff  [envdiff, 0 dirty') + '.*local-only files: 1\]')
 Check 'locked worktree is not proposed' (-not (IdOf 'repo-wt\locked'))
