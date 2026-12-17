@@ -63,12 +63,12 @@ export function windowsFolderPrivate(dir, { created = false, helper = WIN_HELPER
 // running check, and a pass fills the cache windowsFolderPrivate reads. false when it didn't pass or
 // couldn't run; the store's own check then decides.
 const checking = new Map()
-export function windowsFolderPrivateAsync(dir, { helper = WIN_HELPER, run = runOutput } = {}) {
+export function windowsFolderPrivateAsync(dir, { helper = WIN_HELPER, run = runOutput, timeoutMs = 5000 } = {}) {
   if (!WINDOWS && helper === WIN_HELPER) return Promise.resolve(true)
   const resolved = path.resolve(dir), key = folderKey(resolved)
   if (passed(key)) return Promise.resolve(true)
   if (checking.has(key)) return checking.get(key)
-  const answer = run(helper, ['acl-check', resolved], { timeoutMs: 5000 }).then(({ code, stdout }) => {
+  const answer = run(helper, ['acl-check', resolved], { timeoutMs }).then(({ code, stdout }) => {
     const ok = code === 0 && stdout.trim() === 'private'
     if (ok) privateRoots.add(key)
     return ok
