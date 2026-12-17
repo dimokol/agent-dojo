@@ -22,5 +22,6 @@ com.spotify.client	Spotify.app
 %LOCALAPPDATA%\BraveSoftware\Brave-Browser\User Data	brave.exe
 %LOCALAPPDATA%\Vivaldi\User Data	vivaldi.exe
 %APPDATA%\Opera Software	opera.exe
+%LOCALAPPDATA%\Packages\TheBrowserCompany.Arc_ttt1ap7aakyb4\LocalCache\Local\Arc\User Data	Arc.exe
 %LOCALAPPDATA%\Mozilla\Firefox	firefox.exe
 %LOCALAPPDATA%\Spotify	Spotify.exe
