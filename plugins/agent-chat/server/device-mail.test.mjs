@@ -133,6 +133,7 @@ test('should NOT: a name on no device stays held as before, and a local name nev
   await until(() => pc.sync.directory('Reach').length, 'directory loaded')
   const nowhere = await pc.desk.service.call('post', { room: 'lounge', from: 'PCDesk', to: 'Ghost', message: 'anyone?' })
   assert.equal(nowhere.delivery[0].reason, 'not_yet_in_project')
+  assert.equal(nowhere.delivery[0].detail, 'Nobody has the name Ghost on any device; the mail waits here until a session joins under it.')
   assert.equal(outbox(pc).length, 0)
   // Local is joined in another project on this same Mac: the post stays on the Mac.
   const local = await mac.tools.service.call('post', { room: 'dev', from: 'Reach', to: 'Local', message: 'same machine' })
@@ -248,7 +249,7 @@ test('project given: a name reachable there only in a shared room never sends to
   assert.ok(!other.store.history({ room: 'shed' }).length)
 })
 
-test('a post in a shared room to a name not known there yet is held in that room; project or reply_to still crosses', { timeout: 30_000 }, async t => {
+test('a post in a shared room to a name it does not have goes to its one live place, a name nobody holds waits there; project or reply_to still crosses', { timeout: 30_000 }, async t => {
   const { devices: { mac, pc } } = await world(t)
   await mac.desk.service.call('create_room', { room: 'bridge', title: 'Bridge', shared: true })
   await join(mac.desk, 'Lead', 'bridge')
@@ -256,16 +257,18 @@ test('a post in a shared room to a name not known there yet is held in that room
   const other = pc.addProject('garden')
   await join(other, 'RemoteElsewhere', 'shed')
   await until(() => mac.sync.directory('RemoteElsewhere').length && mac.desk.store.sharedRoom('bridge'), 'the directory')
-  for (const to of ['LocalElsewhere', 'RemoteElsewhere']) {
-    const sent = await mac.desk.service.call('post', { room: 'bridge', from: 'Lead', to, message: `hold for ${to}` })
-    assert.equal(sent.route_note, undefined); assert.equal(sent.project, undefined)
-    assert.ok(mac.desk.store.history({ room: 'bridge' }).some(row => row.id === sent.message_id), 'kept in the shared room')
-  }
-  assert.ok(!mac.tools.store.history({ room: 'dev' }).length)
-  await until(() => !outbox(mac).length, 'mac outbox emptied')
-  // The held post reaches a session that joins the shared room later, on the other device.
+  // 2026-12-17 (reach by name): both used to wait in the shared room as not_yet_in_project.
+  const local = await mac.desk.service.call('post', { room: 'bridge', from: 'Lead', to: 'LocalElsewhere', message: 'to tools' })
+  assert.match(local.route_note, /went to room dev under project tools/)
+  assert.ok(mac.tools.store.history({ room: 'dev' }).some(row => row.message === 'to tools'))
+  const remote = await mac.desk.service.call('post', { room: 'bridge', from: 'Lead', to: 'RemoteElsewhere', message: 'to garden' })
+  assert.match(remote.route_note, /RemoteElsewhere is on pc \(project garden\)/)
+  await until(() => other.store.history({ room: 'shed' }).some(row => row.message === 'to garden'), 'filed in the garden')
+  // A name nobody holds waits in the shared room, and reaches a session that joins it later on the other device.
+  const held = await mac.desk.service.call('post', { room: 'bridge', from: 'Lead', to: 'Later', message: 'hold for Later' })
+  assert.equal(held.route_note, undefined); assert.equal(held.delivery[0].reason, 'not_yet_in_project')
   await until(() => pc.desk.store.listRooms().some(row => row.room === 'bridge'), 'bridge on the pc')
-  await until(() => pc.desk.store.history({ room: 'bridge' }).some(row => row.to === 'RemoteElsewhere'), 'the held post on the pc')
+  await until(() => pc.desk.store.history({ room: 'bridge' }).some(row => row.to === 'Later'), 'the held post on the pc')
   const named = await mac.desk.service.call('post', { room: 'bridge', from: 'Lead', to: 'RemoteElsewhere', project: 'garden', message: 'crosses' })
   assert.match(named.route_note, /RemoteElsewhere is on pc \(project garden\)/)
   await until(() => other.store.history({ room: 'shed' }).some(row => row.message === 'crosses'), 'filed in the garden')
@@ -275,6 +278,20 @@ test('a post in a shared room to a name not known there yet is held in that room
   const answer = await until(() => mac.desk.store.history({ room: 'bridge' }).find(row => row.message === 'answer'), 'the answer')
   const back = await mac.desk.service.call('post', { room: 'bridge', from: 'Lead', to: 'RemoteElsewhere', reply_to: answer.id, message: 'thanks' })
   assert.equal(back.device, 'pc')
+})
+
+test('should NOT: a member of the shared room, closed, keeps its mail there though a namesake is live elsewhere', { timeout: 30_000 }, async t => {
+  const { devices: { mac, pc } } = await world(t)
+  await mac.desk.service.call('create_room', { room: 'bridge', title: 'Bridge', shared: true })
+  await join(mac.desk, 'Lead', 'bridge'); await join(mac.desk, 'Peer', 'bridge')
+  await mac.desk.service.call('leave_room', { room: 'bridge', agent: 'Peer' })
+  const other = pc.addProject('garden')
+  await join(other, 'Peer', 'shed')
+  await until(() => mac.sync.directory('Peer').some(row => row.joined), 'the live namesake listed')
+  const sent = await mac.desk.service.call('post', { room: 'bridge', from: 'Lead', to: 'Peer', message: 'for the room peer' })
+  assert.equal(sent.route_note, undefined); assert.equal(sent.device, undefined)
+  assert.ok(mac.desk.store.history({ room: 'bridge' }).some(row => row.message === 'for the room peer'))
+  assert.ok(!other.store.history({ room: 'shed' }).some(row => row.message === 'for the room peer'))
 })
 
 test('a reply to direct mail on a machine with no sync engine says so', { timeout: 30_000 }, async t => {
@@ -490,7 +507,7 @@ test("the sender's own project given: the name's session in the other device's c
   await join(pc.desk, 'Local', 'work')
   await until(() => mac.sync.directory('Open').length === 2 && mac.sync.directory('Closed').some(row => !row.joined) && mac.sync.directory('Local').length, 'directory loaded')
   const post = (to, project) => mac.desk.service.call('post', { room: 'lounge', from: 'Lead', to, project, message: 'fixture' })
-  await assert.rejects(post('Open'), /pass project to choose/)
+  await assert.rejects(post('Open'), /^Error: Open is live in more than one place: Open@pc\/desk, Open@pc\/garden; post to one of these\. Nothing was sent\.$/)
   for (const to of ['Open', 'Closed']) {
     const sent = await post(to, 'desk')
     assert.equal(sent.device, 'pc'); assert.equal(sent.project, 'desk')
@@ -603,4 +620,69 @@ test('cross-project mail to a session on this device joined only in a shared roo
   await until(() => mac.desk.store.remoteMembers('pc-desk').some(row => row.alias === 'Guard' && row.joined), 'Guard on the pc in pc-desk')
   const stays = await mac.desk.service.call('post', { room: 'pc-desk', from: 'DeskLane', to: 'Guard', message: 'fixture for the room' })
   assert.equal(stays.project, undefined); assert.equal(stays.room, 'pc-desk')
+})
+
+// 2026-12-17, reach by name: a bare name reaches its one live holder on any device or project, an
+// ambiguous name is refused with addresses to choose from, and name@project / name@device/project
+// pick one. Repro: from tsabuka-drive (shared) on the PC, a post to MailGuardMerge (live on the Mac,
+// project agent-chats) was held as not_yet_in_project and read as sent.
+test('reach: a bare name in a shared room goes to its one live holder elsewhere', { timeout: 30_000 }, async t => {
+  const { devices: { mac, pc } } = await world(t)
+  await pc.desk.service.call('create_room', { room: 'drive', title: 'Drive', shared: true })
+  await join(pc.desk, 'Reacher', 'drive')
+  const agents = mac.addProject('agents')
+  await join(agents, 'Guard', 'dev')
+  await until(() => pc.sync.directory('Guard').some(row => row.joined) && pc.desk.store.sharedRoom('drive'), 'Guard in the pc directory')
+  const sent = await pc.desk.service.call('post', { room: 'drive', from: 'Reacher', to: 'Guard', message: 'bare name' })
+  assert.equal(sent.device, 'mac'); assert.equal(sent.project, 'agents')
+  assert.match(sent.route_note, /Guard is on mac \(project agents\); this went there through the hub/)
+  await until(() => agents.store.history({ room: 'dev' }).some(row => row.message === 'bare name' && row.from_device === 'pc'), 'filed with Guard on the mac')
+  assert.ok(!pc.desk.store.history({ room: 'drive' }).some(row => row.message === 'bare name' && row.to === 'Guard'), 'not held in the shared room')
+})
+
+test('reach: a live holder on the other device beats a closed namesake in another project there', { timeout: 30_000 }, async t => {
+  const { devices: { mac, pc } } = await world(t)
+  await join(mac.tools, 'Asker', 'dev')
+  const live = pc.addProject('garden'), old = pc.addProject('setup')
+  await join(old, 'harness', 'pc-harness'); await old.service.call('leave_room', { room: 'pc-harness', agent: 'harness' })
+  await join(live, 'harness', 'drive')
+  await until(() => mac.sync.directory('harness').some(row => row.joined && row.project === 'garden'), 'harness live in the directory')
+  const sent = await mac.tools.service.call('post', { room: 'dev', from: 'Asker', to: 'harness', message: 'to the live one' })
+  assert.equal(sent.device, 'pc'); assert.equal(sent.project, 'garden')
+})
+
+test('reach: a name live in two places is refused with an address for each; name@device/project picks one', { timeout: 30_000 }, async t => {
+  const { devices: { mac, pc } } = await world(t)
+  await join(mac.tools, 'Asker', 'dev')
+  const garden = pc.addProject('garden'), shed = pc.addProject('shed')
+  await join(garden, 'Twin', 'work'); await join(shed, 'Twin', 'work')
+  await until(() => mac.sync.directory('Twin').filter(row => row.joined).length === 2, 'both Twins listed')
+  await assert.rejects(mac.tools.service.call('post', { room: 'dev', from: 'Asker', to: 'Twin', message: 'which?' }), error => {
+    assert.match(error.message, /^Twin is live in more than one place: Twin@pc\/garden, Twin@pc\/shed; post to one of these\. Nothing was sent\.$/)
+    assert.match(error.message, ALLOWED_ERROR); return true
+  })
+  const picked = await mac.tools.service.call('post', { room: 'dev', from: 'Asker', to: 'Twin@pc/shed', message: 'you' })
+  assert.equal(picked.device, 'pc'); assert.equal(picked.project, 'shed')
+  await until(() => shed.store.history({ room: 'work' }).some(row => row.message === 'you'), 'filed in shed')
+  const byProject = await mac.tools.service.call('post', { room: 'dev', from: 'Asker', to: 'Twin@garden', message: 'and you' })
+  assert.equal(byProject.project, 'garden')
+  await assert.rejects(mac.tools.service.call('post', { room: 'dev', from: 'Asker', to: 'Twin@phone/garden', message: 'x' }), /Twin is not on a device named phone in project garden/)
+})
+
+test('reach: who lists names across projects and devices, live first, without the other device rooms', { timeout: 30_000 }, async t => {
+  const { devices: { mac, pc } } = await world(t)
+  await join(mac.tools, 'Asker', 'dev')
+  await join(mac.desk, 'Neighbour', 'lobby')
+  const garden = pc.addProject('garden')
+  await join(garden, 'Far', 'secret-room'); await join(garden, 'Gone', 'secret-room')
+  await garden.service.call('leave_room', { room: 'secret-room', agent: 'Gone' })
+  await until(() => mac.sync.directory('Far').length && mac.sync.directory('Gone').length, 'directory loaded')
+  const rows = await mac.tools.service.call('who', {})
+  const row = name => rows.find(r => r.name === name)
+  assert.deepEqual(row('Far'), { name: 'Far', address: 'Far@pc/garden', device: 'pc', project: 'garden', state: 'live' })
+  assert.equal(row('Gone').state, 'closed')
+  assert.equal(row('Neighbour').room, 'lobby'); assert.equal(row('Neighbour').device, 'mac')
+  assert.ok(!JSON.stringify(rows).includes('secret-room'), 'no room names from the other device')
+  assert.ok(rows.findIndex(r => r.state === 'closed') > rows.findLastIndex(r => r.state === 'live'), 'live first')
+  assert.deepEqual((await mac.tools.service.call('who', { name: 'far' })).map(r => r.address), ['Far@pc/garden'])
 })
