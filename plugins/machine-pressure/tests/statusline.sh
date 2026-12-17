@@ -228,5 +228,26 @@ out=$(node --input-type=module -e "
 has "found under LOCALAPPDATA on Windows" "win=$REL/releases/r1/statusline-name.mjs" "$out"
 has "not looked up there elsewhere" "mac=not-lad" "$out"
 
+echo "== account: the tab's profile, flagged when it isn't the saved default"
+# Why: on 2026-12-17 VS Code kept new tabs on ~/.claude-3 after the default was switched to dimo,
+# and nothing on screen said which account a session was using.
+printf '{"lines":[[{"type":"account","defaultFile":"~/active-profile"}]]}' > "$WORK/acct.json"
+acct() { HOME="$WORK/h" USERPROFILE="$WORK/h" SHARED_STATUSLINE_CONFIG="$WORK/acct.json" node --input-type=module -e "
+  const { pathToFileURL } = await import('node:url')
+  const { render } = await import(pathToFileURL('$WORK/bin/server.mjs').href)
+  console.log('[' + await render({}, process.argv[1]) + ']')
+  process.exit(0)" "$1"; }
+mkdir -p "$WORK/h"; echo dimo > "$WORK/h/active-profile"
+has "names the profile" "[acct dimo]" "$(acct /u/.claude-dimo)"
+has "flags a tab off the default" "[acct 3, default is dimo]" "$(acct /u/.claude-3)"
+printf 'dimo\r\n' > "$WORK/h/active-profile"
+has "Windows line ending in the file" "[acct dimo]" "$(acct 'C:/Users/x/.claude-dimo')"
+rm "$WORK/h/active-profile"
+has "no saved default, plain claude" "[acct default]" "$(acct '')"
+has "no saved default, a profile tab" "[acct 2, default is default]" "$(acct /u/.claude-2)"
+printf '{"lines":[["account"]]}' > "$WORK/acct.json"
+echo 3 > "$WORK/h/active-profile"
+has "without defaultFile, never flagged" "[acct dimo]" "$(acct /u/.claude-dimo)"
+
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]
