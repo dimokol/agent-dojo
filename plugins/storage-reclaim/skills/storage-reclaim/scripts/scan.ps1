@@ -104,6 +104,19 @@ public static class SRScan {
         return new long[] { bytes, newest };
     }
 
+    // True when path is a junction or symlink, or holds one (links are not entered).
+    public static bool HasLink(string path) {
+        try { if ((System.IO.File.GetAttributes(path) & System.IO.FileAttributes.ReparsePoint) != 0) return true; } catch { return false; }
+        var stack = new Stack<string>(); stack.Push(path);
+        while (stack.Count > 0) {
+            foreach (var e in List(stack.Pop())) {
+                if (e.Link) return true;
+                if (e.Dir) stack.Push(e.Path);
+            }
+        }
+        return false;
+    }
+
     // True when a file under dir was written after cutoff; folders named in prune are skipped.
     public static bool HasNewer(string dir, DateTime cutoffUtc, string[] prune) {
         var stack = new Stack<string>(); stack.Push(dir);
@@ -413,11 +426,16 @@ function Sift([string]$top, [string[]]$paths) {
     return , $free
 }
 function RmAction([string[]]$paths) {
-    # rd, not Remove-Item -Recurse: Windows PowerShell 5.1 follows junctions (pnpm's node_modules)
-    # into their target, and \\?\ gets past the 260-character limit.
-    return (($paths | ForEach-Object {
-        if (Test-Path -LiteralPath $_ -PathType Container) { 'cmd /c rd /s /q "\\?\' + $_ + '"' } else { 'Remove-Item -LiteralPath ' + (Q $_) + ' -Force' }
-    }) -join '; ')
+    # recheck.ps1 repeats the in-use check right before it deletes, removes a junction as a link
+    # (never through it: pnpm's node_modules is junctions into the store) and prints what each freed.
+    # A command line holds at most 32767 characters: a long list (old Temp items) becomes several calls.
+    $head = "powershell -NoProfile -ExecutionPolicy Bypass -File $(Q "$PSScriptRoot\recheck.ps1") -Rm"
+    $calls = @(); $cur = $head
+    foreach ($p in $paths) {
+        if ($cur.Length + $p.Length -gt 8000 -and $cur -ne $head) { $calls += $cur; $cur = $head }
+        $cur += ' ' + (Q $p)
+    }
+    return (@($calls) + $cur) -join '; '
 }
 function Cand([string]$back, [string]$cls, [int]$rec, [string]$what, [string]$action, [double]$bytes, [string[]]$paths) {
     $mine = New-Object Collections.Generic.HashSet[string] ([StringComparer]::OrdinalIgnoreCase); foreach ($p in $paths) { [void]$mine.Add($p) }
@@ -585,7 +603,13 @@ foreach ($repo in $repos) {
                         if ($free.Count) {
                             $GITROW[$wt] = 1
                             $rec = [int](IsIdle $wt)
-                            Cand 'git' 'Q' $rec "worktree $(Tilde $wt) ($(if ($merged) { 'merged' } else { 'on origin' }), clean)" "git -C $(Q $repo) worktree remove $(Q $wt)" $size @($wt)
+                            # git worktree remove deletes ignored folders too, and on Windows it has followed a
+                            # node_modules junction into the main checkout and emptied it. Folders holding a
+                            # link go first, through recheck.ps1, which removes links as links.
+                            $linkDirs = @($ign | Where-Object { $_ -like '!! *' } | ForEach-Object { "$wt\$(($_.Substring(3).Trim('"').TrimEnd('/')) -replace '/', '\')" } | Where-Object { (Test-Path -LiteralPath $_) -and [SRScan]::HasLink($_) })
+                            $wtAct = "git -C $(Q $repo) worktree remove $(Q $wt)"
+                            if ($linkDirs) { $wtAct = "$(RmAction $linkDirs); if (`$LASTEXITCODE -eq 0) { $wtAct }" }
+                            Cand 'git' 'Q' $rec "worktree $(Tilde $wt) ($(if ($merged) { 'merged' } else { 'on origin' }), clean)" $wtAct $size @($wt)
                         }
                     }
                 }
@@ -976,7 +1000,7 @@ if ($line) { $line }
 
 $details.ToString().TrimEnd()
 ''
-'=== ACTIONS (the command behind each ID; re-check [IN USE] right before running) ==='
+'=== ACTIONS (the command behind each ID; recheck.ps1 re-checks for use right before it deletes) ==='
 $acts.ToString().TrimEnd()
 ''
 "Survey only, nothing deleted. $([int]((Get-Date) - $t0).TotalSeconds) s."

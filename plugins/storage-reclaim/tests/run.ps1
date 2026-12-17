@@ -66,6 +66,7 @@ foreach ($b in 'merged', 'envdiff') { G -C "$D\repo" worktree add -q "$D\repo-wt
 G -C "$D\repo-wt\merged" commit -q --allow-empty -m work
 G -C "$D\repo" merge -q --ff-only merged; G -C "$D\repo" push -q origin main
 MB "$D\repo-wt\merged\node_modules\x" 1
+cmd /c mklink /J "$D\repo-wt\merged\node_modules\shared" "$D\repo\node_modules" | Out-Null
 Copy-Item -LiteralPath "$D\repo\.env" "$D\repo-wt\merged\.env"
 G -C "$D\repo-wt\envdiff" push -q origin envdiff; Txt "$D\repo-wt\envdiff\.env" 'A=2'
 G -C "$D\repo" worktree add -q "$D\repo-wt\locked" -b locked; G -C "$D\repo" push -q origin locked
@@ -102,13 +103,20 @@ MB "$L\fakeb-updater\blob" 2; MB "$L\fakec-updater\blob" 2
 NodeProject "$D\agentproj"
 New-Item -ItemType Directory -Force -Path "$fake\bin" | Out-Null
 foreach ($n in 'fakeb', 'fakec', 'claude') { Copy-Item -LiteralPath "$env:SystemRoot\System32\cmd.exe" "$fake\bin\$n.exe" }
+# For recheck.ps1: a folder reached through a junction, junctions inside a folder and as a path, a glob match.
+MB "$fake\real-dev\code\tool\.venv\lib\big" 1; New-Item -ItemType Directory -Force -Path "$fake\real-dev\code\tool2\src" | Out-Null
+cmd /c mklink /J "$U\Dev" "$fake\real-dev" | Out-Null
+MB "$L\dropme\blob" 1; MB "$L\appx\keep.db" 1; MB "$L\appx\tmp" 1
+MB "$fake\store2\keep.bin" 1; MB "$L\droplinks\own\x" 1
+cmd /c mklink /J "$L\droplinks\pkg" "$fake\store2" | Out-Null
+MB "$fake\store3\keep.bin" 1; cmd /c mklink /J "$L\alink" "$fake\store3" | Out-Null
 
 # Everything old enough to count as idle.
 Get-ChildItem -LiteralPath $fake -Recurse -Force -ErrorAction SilentlyContinue | Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } | ForEach-Object { try { $_.LastWriteTime = $old } catch { } }
 MB "$A\Nextcloud\Nextcloud-2.0.0-x64.msi" 2   # this week's: may be mid-install
 
 $conf = "$U\.config\storage-reclaim"; New-Item -ItemType Directory -Force -Path $conf | Out-Null
-[IO.File]::WriteAllLines("$conf\never-touch.txt", @("~\AppData\Local\keepme-updater`tthe user said keep", "~\Documents\private`toff limits"))
+[IO.File]::WriteAllLines("$conf\never-touch.txt", @("~\AppData\Local\keepme-updater`tthe user said keep", "~\Documents\private`toff limits", "~\Dev\code\tool2`tthrough a junction", "~\AppData\Local\appx\*.db`ta file inside a cache"))
 [IO.File]::WriteAllLines("$conf\apps.tsv", @("%LOCALAPPDATA%\fakeb-updater`tfakeb.exe", "%LOCALAPPDATA%\fakec-updater`tfakec.exe"))
 [IO.File]::WriteAllLines("$conf\decisions.tsv", @("date`tpath`tdecision`trecheck`tnote", "2026-01-01`t~\AppData\Local\foo-updater`tkeep`t2999-01-01`ttest"))
 
@@ -118,6 +126,7 @@ $pids += (Start-Process cmd -ArgumentList '/c', 'ping -n 300 127.0.0.1 >nul & re
 $pids += (Start-Process "$fake\bin\fakeb.exe" -ArgumentList '/c', 'ping -n 300 127.0.0.1 >nul' -WorkingDirectory $fake -WindowStyle Hidden -PassThru).Id
 $pids += (Start-Process "$fake\bin\fakec.exe" -ArgumentList '/c', 'ping -n 300 127.0.0.1 >nul & rem --user-data-dir=x' -WorkingDirectory $fake -WindowStyle Hidden -PassThru).Id
 $pids += (Start-Process "$fake\bin\claude.exe" -ArgumentList '/k' -WorkingDirectory "$D\agentproj" -WindowStyle Hidden -PassThru).Id
+$pids += (Start-Process cmd -ArgumentList '/c', 'ping -n 300 127.0.0.1 >nul' -WorkingDirectory "$fake\real-dev\code\tool" -WindowStyle Hidden -PassThru).Id
 Start-Sleep -Milliseconds 800
 
 # Files only: folder timestamps move on their own. PowerShell writes its module cache (pwsh its startup data) and a policy
@@ -176,6 +185,7 @@ $w = IdOf 'worktree ~\Documents\repo-wt\merged'
 Check 'merged clean worktree gets a git row' ([bool]$w)
 Check 'worktree row is labelled git' ((Row 'repo-wt\merged') -match ' git ')
 Check 'worktree action is git worktree remove' (Has "git -C '$D\repo' worktree remove '$D\repo-wt\merged'")
+Check 'a worktree holding a junction loses it as a link before git worktree remove' ($out -match [regex]::Escape("recheck.ps1' -Rm '$D\repo-wt\merged\node_modules'; if (`$LASTEXITCODE -eq 0) { git -C '$D\repo' worktree remove '$D\repo-wt\merged' }"))
 Check 'worktree whose .env differs is not proposed' (-not (IdOf 'repo-wt\envdiff'))
 Check 'envdiff shows 1 local-only file' ($out -match [regex]::Escape('repo-wt\envdiff  [envdiff, 0 dirty') + '.*local-only files: 1\]')
 Check 'locked worktree is not proposed' (-not (IdOf 'repo-wt\locked'))
@@ -183,8 +193,8 @@ Check 'locked worktree shows its reason' (Has 'LOCKED (agent running)')
 
 $lk = Row 'linked:'
 Check 'a junction inside node_modules is not counted (50 MB store outside)' ($lk -and $lk -match '\s0\.0\s')
-Check 'folders are deleted with rd, which removes a junction and not its target' ($out -match [regex]::Escape("cmd /c rd /s /q `"\\?\$D\linked\node_modules`""))
-Check 'no action uses Remove-Item -Recurse on a folder' (-not ($out -match "Remove-Item -LiteralPath '[^']*' -Recurse"))
+Check 'delete rows run recheck.ps1' ($out -match [regex]::Escape("recheck.ps1' -Rm '$D\linked\node_modules'"))
+Check 'no action uses Remove-Item -Recurse or rd /s' (-not ($out -match "Remove-Item -LiteralPath '[^']*' -Recurse|rd /s"))
 
 Check 'playwright browser builds get a row' ([bool](IdOf 'ms-playwright: 1 browser build'))
 Check 'the MCP login profile is never in an action' (-not (Has 'mcp-chrome-profile"'))
@@ -223,6 +233,32 @@ $out = Run @{ STORAGE_RECLAIM_METADATA_ONLY = 'true' }
 $table = ($out -split "`r?`n" | ForEach-Object -Begin { $on = $false } -Process { if ($_ -like 'QUICK WINS*') { $on = $true }; if ($on) { $_ }; if ($_ -like 'back:*') { $on = $false } }) -join "`n"
 Check 'metadata_only says so' (Has 'metadata_only: no file is read or hashed')
 Check 'metadata_only holds a worktree it cannot compare' (-not (IdOf 'worktree ~\Documents\repo-wt\merged'))
+
+# recheck.ps1: the delete-time re-check, then a delete.
+$rc = Join-Path $PSScriptRoot '..\skills\storage-reclaim\scripts\recheck.ps1'
+function RRun([string[]]$argv) { Run @{} $rc $argv }
+$o = RRun @("$L\dropme", "$L\fakeb-updater", "$L\keepme-updater", "$D\busy-app\node_modules", "$D\agentproj\.next"); $st = $status
+Check 'recheck: a free path passes (its own command line does not hold it)' ($o.Contains('ok     ~\AppData\Local\dropme'))
+Check "recheck: a running app's cache is held" ($o.Contains('HELD   ~\AppData\Local\fakeb-updater  (fakeb is running'))
+Check 'recheck: never-touch is held' ($o.Contains('HELD   ~\AppData\Local\keepme-updater  (never-touch'))
+Check 'recheck: a process in the repo holds its build output' ($o.Contains('HELD   ~\Documents\busy-app\node_modules  (runs in ~\Documents\busy-app'))
+Check "recheck: an agent CLI in the repo doesn't" ($o.Contains('ok     ~\Documents\agentproj\.next'))
+Check 'recheck: exits 1 when anything is held' ($st -eq 1)
+$o = RRun @("$U\Dev\code\tool", "$fake\real-dev\code\tool2", "$L\appx", "$D\idle-app\.git", "$D\idle-app", "$L\uv\cache")
+Check 'recheck: a process in a folder reached through a junction holds it' ($o.Contains('HELD   ~\Dev\code\tool  ('))
+Check 'recheck: a never-touch entry under a junction holds the real path' ($o -match [regex]::Escape("HELD   $fake\real-dev\code\tool2  (never-touch"))
+Check 'recheck: a folder holding a never-touch glob match is held' ($o.Contains('HELD   ~\AppData\Local\appx  (never-touch'))
+Check 'recheck: a .git folder is held' ($o.Contains('HELD   ~\Documents\idle-app\.git  (never-touch'))
+Check 'recheck: a folder holding a git checkout is held' ($o.Contains('HELD   ~\Documents\idle-app  (holds a git checkout'))
+Check "recheck: a package manager's own git repos don't hold its cache" ($o.Contains('ok     ~\AppData\Local\uv\cache'))
+$o = RRun @('-Rm', "$L\dropme"); $st = $status
+Check 'recheck -Rm deletes a path that passes' (-not (Test-Path -LiteralPath "$L\dropme") -and $st -eq 0)
+Check 'recheck -Rm prints what it freed' ($o -match 'freed  ~\\AppData\\Local\\dropme  measured [\d.]+ GB, drive \+' -and $o -match 'free on ')
+Check 'recheck -Rm left everything else alone' (Test-Path -LiteralPath "$L\keepme-updater")
+$o = RRun @('-Rm', "$L\droplinks", "$L\alink"); $st = $status
+Check 'recheck -Rm removes a folder holding a junction' (-not (Test-Path -LiteralPath "$L\droplinks") -and $st -eq 0)
+Check "recheck -Rm never empties a junction's target" (Test-Path -LiteralPath "$fake\store2\keep.bin")
+Check 'recheck -Rm removes a junction given as a path as a link only' ((-not (Test-Path -LiteralPath "$L\alink")) -and (Test-Path -LiteralPath "$fake\store3\keep.bin") -and $o.Contains('its target stays'))
 
 # First run without keep-lists copies the templates.
 Remove-Item -LiteralPath $conf -Recurse -Force
