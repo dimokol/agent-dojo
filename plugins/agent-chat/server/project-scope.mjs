@@ -61,7 +61,25 @@ export function runOutput(file, args, { timeoutMs = 2000, ...options } = {}) {
 }
 // The same answer without blocking: the shared daemon opens many tabs' connections in one thread,
 // and a git that takes seconds on a busy machine must not hold up the others.
-export async function projectRootAsync(start, { strict = false, timeoutMs = 3000 } = {}) {
-  const { code, stdout, error } = await runOutput(gitBinary(), GIT_ARGS(start), { timeoutMs })
+export async function projectRootAsync(start, { strict = false, timeoutMs = 3000, run = runOutput } = {}) {
+  const { code, stdout, error } = await run(gitBinary(), GIT_ARGS(start), { timeoutMs })
   return code === 0 ? fromCommon(start, stdout.trim()) : failed(start, error ?? {}, strict, code !== null)
 }
+// The daemon's lookup. A mass tab restore opens many tabs in a few folders at once, and one git per
+// tab on a loaded machine made each of them slow enough to time out. Tabs in one folder share the
+// git that is running, and its answer serves the folder for SCOPE_MS. Only answers are kept: a git
+// that didn't answer is asked again by the next tab.
+const SCOPE_MS = 60_000
+const scopes = new Map(), asking = new Map()
+export function sharedProjectRoot(start, { now = Date.now, ...options } = {}) {
+  const known = scopes.get(start)
+  if (known && now() - known.at < SCOPE_MS) return Promise.resolve(known.root)
+  if (asking.has(start)) return asking.get(start)
+  const answer = projectRootAsync(start, options)
+    .then(root => { scopes.set(start, { root, at: now() }); return root })
+    .finally(() => asking.delete(start))
+  asking.set(start, answer)
+  return answer
+}
+// For tests.
+export function forgetSharedProjectRoots() { scopes.clear(); asking.clear() }

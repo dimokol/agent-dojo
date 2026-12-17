@@ -12,7 +12,8 @@ import { createController } from './controller.mjs'
 import { tools } from './tools.mjs'
 import { isBroadcast, requireBroadcastIntent } from './message-policy.mjs'
 import { inferNativeSession, processIdentities, processIdentity, codexProfileHome, isProcessLive } from './native-session.mjs'
-import { projectRoot, projectRootAsync } from './project-scope.mjs'
+import { projectRoot, sharedProjectRoot } from './project-scope.mjs'
+import { windowsFolderPrivateAsync } from './platform.mjs'
 import { resolveClaudeConversation, resolveClaudeLifecycleStart, pendingRegistrationSource, observeClaudeLifecycle, claudeLifecycleAncestors, currentClaudeConversation, clearRegistrationRetry, clearRestoreNotice, CALL_BOUNDS } from './claude-lifecycle.mjs'
 import { participantId } from './participant-identity.mjs'
 import { claudeFailureFlags } from './claude-failure-flags.mjs'
@@ -1094,19 +1095,31 @@ function sweepWakeFilesSoon(env) {
 }
 // One tab's connection: its store and service, set up from the tab's environment and folder.
 // Errors here are start-up failures; startupErrorText says what the user can do about them.
-export async function openConnection({ env = process.env, proc = ownProcess(), scopeOf = projectRoot, withSync = false } = {}) {
+const SCOPE_BUDGET_MS = 15_000
+export async function openConnection({ env = process.env, proc = ownProcess(), scopeOf = projectRoot, withSync = false, checkFolders = null } = {}) {
   if (env.AGENT_CHAT_DIR || env.AGENT_CHAT_PROJECT) throw new Error('Candidate supports inferred projects only; explicit legacy overrides need migration review')
   const root = env.AGENT_CHAT_ROOT || defaultChatRoot()
+  const stateRoot = env.AGENT_CHAT_STATE_ROOT || path.join(os.homedir(), '.local', 'state', 'agent-chat')
   // A git that times out must not bind this tab to the wrong project for its whole life: retry
   // once, then fail visibly. A failure here leaves the tab with no agent-chat at all, and 3 s
-  // lost that race while many tabs restored at once, so the bound is generous.
+  // lost that race while many tabs restored at once, so the bound is generous. Both tries share
+  // SCOPE_BUDGET_MS: two full tries in a row (20 s) outlasted what a tab waits for its first answer.
+  const deadline = Date.now() + SCOPE_BUDGET_MS
   let scope
-  try { scope = await scopeOf(proc.cwd, { strict: true, timeoutMs: 10_000 }) } catch { scope = await scopeOf(proc.cwd, { strict: true, timeoutMs: 10_000 }) }
+  try { scope = await scopeOf(proc.cwd, { strict: true, timeoutMs: 10_000 }) }
+  catch (error) {
+    const left = deadline - Date.now()
+    if (left < 1000) throw error
+    scope = await scopeOf(proc.cwd, { strict: true, timeoutMs: left })
+  }
+  // The daemon checks the two roots without blocking first; the store's own checks below then find
+  // them passed instead of stopping every other tab's connection for up to 5 s each.
+  if (checkFolders) for (const dir of [root, stateRoot]) if (fs.existsSync(dir)) await checkFolders(dir)
   // Tabs Terminal Resume restored but that are not opened yet read 'unopened' instead of closed.
   // Direct mail to such a lane asks Terminal Resume to resume its tab (wake on mail).
   const unopenedDir = env.AGENT_CHAT_UNOPENED_DIR || defaultUnopenedDir()
   const requestsDir = env.AGENT_CHAT_RESUME_REQUESTS_DIR || resumeRequestsDir()
-  const store = createStore({ root, projectRoot: scope, stateRoot: env.AGENT_CHAT_STATE_ROOT || path.join(os.homedir(), '.local', 'state', 'agent-chat'),
+  const store = createStore({ root, projectRoot: scope, stateRoot,
     unopened: () => unopenedSnapshot({ dir: unopenedDir }), requestResume: session => requestResume(session, { dir: requestsDir }) })
   const adapters = createAdapters({ stateRoot: store.stateRoot, verifiedClaudeVersion: (version, options) => isVerifiedVersion(version, { ...options, env: versionEnv(env) }),
     wake: wakeMode(env), wakeDir: defaultWakeDir(env) })
@@ -1117,7 +1130,7 @@ export async function openConnection({ env = process.env, proc = ownProcess(), s
   const sync = withSync ? () => { try { return syncFor({ stateRoot: store.stateRoot, chatRoot: root }) } catch { return null } } : null
   return { store, service: createService({ store, sync, env, proc, adapters }) }
 }
-export const openDaemonConnection = options => openConnection({ ...options, scopeOf: projectRootAsync, withSync: true })
+export const openDaemonConnection = options => openConnection({ ...options, scopeOf: sharedProjectRoot, withSync: true, checkFolders: windowsFolderPrivateAsync })
 export function startupErrorText(error, env = process.env) {
   const legacy = ['AGENT_CHAT_PROJECT', 'AGENT_CHAT_DIR'].filter(name => env[name])
   // An unsafe folder is named: it's the user's own path, and they can fix it.

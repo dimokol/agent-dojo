@@ -8,6 +8,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { runOutput } from './project-scope.mjs'
 
 export { WINDOWS, ownedByMe, ownedByMeOrRoot, hasModeBits, modeIs } from './file-modes.mjs'
 import { WINDOWS } from './file-modes.mjs'
@@ -40,22 +41,44 @@ export const WIN_HELPER = path.join(path.dirname(fileURLToPath(import.meta.url))
 // Folders whose ACL passed in this process; anything below them inherits it.
 const privateRoots = new Set()
 const under = (dir, root) => dir === root || dir.startsWith(root.endsWith(path.sep) ? root : root + path.sep)
+// The cache key: mkdirSync returns the first folder it made as \\?\C:\..., and a later check of the
+// same folder asks for C:\...; without this the folder agent-chat just locked was checked again.
+const folderKey = resolved => /^\\\\\?\\[A-Za-z]:\\/.test(resolved) ? resolved.slice(4) : resolved
+const passed = key => { for (const root of privateRoots) if (under(key, root)) return true; return false }
 
 // Windows only: is dir private to this user (its ACL names only this user, SYSTEM and
 // Administrators)? created: agent-chat just made it, so lock it first. Throws when the helper
 // can't run, so a missing exe never reads as "private".
 export function windowsFolderPrivate(dir, { created = false, helper = WIN_HELPER, run = execFileSync } = {}) {
   if (!WINDOWS && helper === WIN_HELPER) return true
-  const resolved = path.resolve(dir)
-  for (const root of privateRoots) if (under(resolved, root)) return true
+  const resolved = path.resolve(dir), key = folderKey(resolved)
+  if (passed(key)) return true
   const output = run(helper, [created ? 'acl-lock' : 'acl-check', resolved], { encoding: 'utf8', timeout: 5000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }).trim()
   if (output !== 'private') return false
-  privateRoots.add(resolved)
+  privateRoots.add(key)
   return true
+}
+// The same check of an existing folder for the shared daemon, which opens many tabs' connections on
+// one thread: a check that takes seconds on a busy machine must not hold up the others. Tabs share a
+// running check, and a pass fills the cache windowsFolderPrivate reads. false when it didn't pass or
+// couldn't run; the store's own check then decides.
+const checking = new Map()
+export function windowsFolderPrivateAsync(dir, { helper = WIN_HELPER, run = runOutput } = {}) {
+  if (!WINDOWS && helper === WIN_HELPER) return Promise.resolve(true)
+  const resolved = path.resolve(dir), key = folderKey(resolved)
+  if (passed(key)) return Promise.resolve(true)
+  if (checking.has(key)) return checking.get(key)
+  const answer = run(helper, ['acl-check', resolved], { timeoutMs: 5000 }).then(({ code, stdout }) => {
+    const ok = code === 0 && stdout.trim() === 'private'
+    if (ok) privateRoots.add(key)
+    return ok
+  }).finally(() => checking.delete(key))
+  checking.set(key, answer)
+  return answer
 }
 
 // For tests: forget which roots passed.
-export function resetPrivateRoots() { privateRoots.clear() }
+export function resetPrivateRoots() { privateRoots.clear(); checking.clear() }
 
 // Windows process rows from agent-chat-win.exe: { pid, ppid, start, mine, image, name } per live
 // PID asked for, or every process with all. Throws when the helper fails, so a check that could
