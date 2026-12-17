@@ -102,7 +102,7 @@ MB "$L\ms-playwright-mcp\mcp-chrome-1\x" 1; MB "$L\NuGet\v3-cache\x" 1
 MB "$L\fakeb-updater\blob" 2; MB "$L\fakec-updater\blob" 2
 NodeProject "$D\agentproj"
 New-Item -ItemType Directory -Force -Path "$fake\bin" | Out-Null
-foreach ($n in 'fakeb', 'fakec', 'claude') { Copy-Item -LiteralPath "$env:SystemRoot\System32\cmd.exe" "$fake\bin\$n.exe" }
+foreach ($n in 'fakeb', 'fakec', 'claude', 'fakeelectron') { Copy-Item -LiteralPath "$env:SystemRoot\System32\cmd.exe" "$fake\bin\$n.exe" }
 # For recheck.ps1: a folder reached through a junction, junctions inside a folder and as a path, a glob match.
 MB "$fake\real-dev\code\tool\.venv\lib\big" 1; New-Item -ItemType Directory -Force -Path "$fake\real-dev\code\tool2\src" | Out-Null
 cmd /c mklink /J "$U\Dev" "$fake\real-dev" | Out-Null
@@ -244,6 +244,11 @@ Check 'recheck: never-touch is held' ($o.Contains('HELD   ~\AppData\Local\keepme
 Check 'recheck: a process in the repo holds its build output' ($o.Contains('HELD   ~\Documents\busy-app\node_modules  (runs in ~\Documents\busy-app'))
 Check "recheck: an agent CLI in the repo doesn't" ($o.Contains('ok     ~\Documents\agentproj\.next'))
 Check 'recheck: exits 1 when anything is held' ($st -eq 1)
+# The scan proposed FakeElectron's cache while it was closed; it has opened since.
+$pids += (Start-Process "$fake\bin\fakeelectron.exe" -ArgumentList '/k' -WorkingDirectory $fake -WindowStyle Hidden -PassThru).Id
+Start-Sleep -Milliseconds 500
+$o = RRun @("$A\FakeElectron\Cache")
+Check 'recheck: an Electron app that opened after the scan holds its cache (no apps.tsv row)' ($o.Contains('HELD   ~\AppData\Roaming\FakeElectron\Cache  (FakeElectron is running'))
 $o = RRun @("$U\Dev\code\tool", "$fake\real-dev\code\tool2", "$L\appx", "$D\idle-app\.git", "$D\idle-app", "$L\uv\cache")
 Check 'recheck: a process in a folder reached through a junction holds it' ($o.Contains('HELD   ~\Dev\code\tool  ('))
 Check 'recheck: a never-touch entry under a junction holds the real path' ($o -match [regex]::Escape("HELD   $fake\real-dev\code\tool2  (never-touch"))

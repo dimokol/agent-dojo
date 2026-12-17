@@ -203,6 +203,7 @@ function Full([string]$p) {
 function Tilde([string]$p) { if ($p -and $p.StartsWith($H + '\', 'OrdinalIgnoreCase')) { return '~' + $p.Substring($H.Length) } return $p }
 function Under([string]$p, [string]$base) { return $p -and $base -and ($p -ieq $base -or $p.StartsWith($base.TrimEnd('\') + '\', 'OrdinalIgnoreCase')) }
 function GB([double]$b) { return ($b / 1e9).ToString('0.00', $inv) }
+function Norm([string]$s) { return ($s.ToLowerInvariant() -replace '[^a-z0-9]', '') }
 function Cut([string]$s) { $s = $s -replace '\s+', ' '; return $s.Substring(0, [Math]::Min(80, $s.Length)) }
 function ReadList([string]$file) { if (Test-Path -LiteralPath $file) { Get-Content -LiteralPath $file -Encoding UTF8 | Where-Object { $_ -and -not $_.StartsWith('#') } } }
 # A never-touch glob as a regex over the whole path, with -like's meaning: * matches across folders.
@@ -215,11 +216,19 @@ $skill = Split-Path -Parent $PSScriptRoot
 $procs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
 if ($procs.Count -lt 5) { [Console]::Error.WriteLine("Win32_Process listed only $($procs.Count) processes; without a process list nothing can be checked for use, so nothing is deleted."); exit 1 }
 $byPid = @{}; foreach ($p in $procs) { $byPid[[int]$p.ProcessId] = $p }
-$SELF = @{}; $q = $PID
-while ($q -and $byPid.ContainsKey([int]$q) -and -not $SELF.ContainsKey([int]$q)) { $SELF[[int]$q] = 1; $q = [int]$byPid[[int]$q].ParentProcessId }
 $AGENT = @{}
 foreach ($p in $procs) { if ($p.Name -match '^(claude|codex)(\.exe)?$' -or "$($p.CommandLine)" -match '[\\/]codex(\.js)?"?(\s|$)') { $AGENT[[int]$p.ProcessId] = 1 } }
 $CLI = @($AGENT.Keys)   # only shells an agent CLI started itself, not their children
+# This script's chain, up to the agent that ran it. Windows reuses process IDs, so a parent counts
+# only when it started before its child; a later process with a dead parent's ID is someone else.
+$SELF = @{}; $q = $PID
+while ($q -and $byPid.ContainsKey([int]$q) -and -not $SELF.ContainsKey([int]$q)) {
+    $me = $byPid[[int]$q]; $SELF[[int]$q] = 1
+    if ($CLI -contains [int]$q) { break }
+    $par = [int]$me.ParentProcessId
+    if (-not $byPid.ContainsKey($par) -or $byPid[$par].CreationDate -gt $me.CreationDate) { break }
+    $q = $par
+}
 foreach ($p in $procs) { if ($CLI -contains [int]$p.ParentProcessId -and $p.Name -match '^(bash|sh|zsh|cmd|powershell|pwsh)\.exe$') { $AGENT[[int]$p.ProcessId] = 1 } }
 $OTHERS = @($procs | Where-Object { -not $SELF.ContainsKey([int]$_.ProcessId) })
 $PCWD = @{}; foreach ($p in $OTHERS) { $c = [SRRecheck]::Cwd([int]$p.ProcessId); if ($c) { $PCWD[[int]$p.ProcessId] = $c } }
@@ -249,7 +258,7 @@ foreach ($file in "$skill\apps.tsv", "$conf\apps.tsv") {
     foreach ($ln in ReadList $file) {
         $c = $ln -split "`t"
         if ($c.Count -lt 2 -or $c[1] -notmatch '\.exe$') { continue }
-        $dir = Full ($c[0] -replace '%USERPROFILE%', $H -replace '%LOCALAPPDATA%', $env:LOCALAPPDATA -replace '%APPDATA%', $env:APPDATA)
+        $dir = Full ([Environment]::ExpandEnvironmentVariables(($c[0] -replace '%USERPROFILE%', $H -replace '%LOCALAPPDATA%', $env:LOCALAPPDATA -replace '%APPDATA%', $env:APPDATA)))
         if ($dir) { $APPDIR += $dir; $APPEXE += $c[1].Trim() }
     }
 }
@@ -296,6 +305,15 @@ function Why([string]$p) {
             # A browser started on its own --user-data-dir (a test or agent browser) keeps its cache there.
             if ($o.Name -ieq $APPEXE[$i] -and "$($o.CommandLine)" -notmatch '--user-data-dir') { return "$([IO.Path]::GetFileNameWithoutExtension($APPEXE[$i])) is running (pid $($o.ProcessId)); quit it first" }
         }
+    }
+    # Electron apps need no apps.tsv row: as in scan.ps1, AppData\<X> is held while a process
+    # named like X runs (letters and digits only, any case: Slack, slack.exe).
+    foreach ($ad in $env:APPDATA, $env:LOCALAPPDATA) {
+        if (-not $ad -or -not (Under $p (Full $ad)) -or $p -ieq (Full $ad)) { continue }
+        $x = ($p.Substring((Full $ad).Length + 1) -split '\\')[0]
+        $n = Norm $x
+        if ($n.Length -lt 3) { continue }
+        foreach ($o in $OTHERS) { if ((Norm ([IO.Path]::GetFileNameWithoutExtension("$($o.Name)"))) -eq $n) { return "$x is running (pid $($o.ProcessId)); quit it first" } }
     }
     # Build output inside a repo: a dev server or watcher started in the repo may be using it.
     $parent = Split-Path -Parent $p
