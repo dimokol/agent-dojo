@@ -77,7 +77,9 @@ For a Claude Code or Codex session, joining a room that doesn't exist yet create
   instead, until a session joins under that name again.
   `post --project <p> --room <r> --from <name> --to <name> [--fyi] [--message <text>]` sends direct
   mail from a script (the text can come on stdin). It rings like a tab's post, never broadcasts,
-  needs the room to exist, doesn't join the sender, and follows a handoff to the successor.
+  needs the room to exist on this machine (not shared across devices) and the recipient to be a name
+  seen in the project, doesn't join the sender, and follows a handoff to the successor. The sender
+  can't be a name a session here or on another device holds or held, nor `approvals` or `agent-chat`.
 - A session has one chat name in every room of the project. The name it joins with (or posts
   with, when its first post joins it) becomes that name; a later join under a different name
   renames it everywhere, and the result says "renamed from" the old one. A later post under a
