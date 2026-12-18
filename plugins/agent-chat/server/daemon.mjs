@@ -7,8 +7,10 @@
 // server.mjs. The bridge connects to <socket>, starting this daemon when nothing answers, and sends
 // one hello line: its own PID, its parent's PID (the tab), its folder and the environment keys in
 // HELLO_ENV. The daemon answers {"ok":true} or {"error":"<text>"}, then the connection carries MCP
-// lines both ways. Each connection gets its own store and service, exactly as a server.mjs started
-// by that tab would have, with the bridge standing in for the server process.
+// lines both ways. The answer comes before the connection's store opens: a store that then fails
+// to open answers each MCP call with the refusal text instead. Each connection gets its own store
+// and service, exactly as a server.mjs started by that tab would have, with the bridge standing in
+// for the server process.
 //
 // One daemon runs per socket; a lock next to the socket keeps a second one from starting. It exits
 // IDLE_MS after its last connection closes. The socket and its folder are private to this user.
@@ -74,7 +76,7 @@ function privateFolder(directory) {
   if (!stat.isDirectory() || !ownedByMe(stat) || hasModeBits(stat, 0o077)) throw new Error(`unsafe daemon folder ${directory}`)
 }
 
-export function startDaemon(socketPath, { idleMs = Number(process.env.AGENT_CHAT_DAEMON_IDLE_MS) || 120_000, keyCheckMs = 30_000, log = () => {}, exit = code => process.exit(code) } = {}) {
+export function startDaemon(socketPath, { idleMs = Number(process.env.AGENT_CHAT_DAEMON_IDLE_MS) || 120_000, keyCheckMs = 30_000, log = () => {}, exit = code => process.exit(code), open = openDaemonConnection } = {}) {
   if (!path.isAbsolute(socketPath)) throw new Error('absolute socket path required')
   privateFolder(path.dirname(socketPath))
   // SQLite holds an OS lock for the daemon's life; process death, SIGKILL included, releases it.
@@ -122,26 +124,46 @@ export function startDaemon(socketPath, { idleMs = Number(process.env.AGENT_CHAT
     socket.on('data', countBytes)
     lines.on('close', () => { if (state !== 'open') state = 'closed'; closeService() })
     lines.on('error', () => {})
+    // After a failed open: every call gets the start-up refusal as its answer. The bridge has its
+    // {"ok":true} by then, so the text reaches the tab as the answer to initialize.
+    let failure = null
+    const answerFailed = line => {
+      let id
+      try { id = JSON.parse(line)?.id } catch { return }
+      if (id === undefined || id === null || socket.destroyed) return
+      socket.write(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32603, message: failure } }) + '\n')
+    }
     lines.on('line', async line => {
       if (state === 'open') return relay.emit('line', line)
       if (state === 'opening') return pending.push(line)
+      if (state === 'failed') return answerFailed(line)
       if (state !== 'hello') return
       state = 'opening'; clearTimeout(helloTimer); socket.off('data', countBytes)
       const hello = parseHello(line)
       const refuse = text => { socket.end(JSON.stringify({ error: text }) + '\n'); state = 'closed' }
       if (!hello) return refuse('Agent-chat bridge sent an invalid hello')
       if (windowsPipe && hello.key !== windowsPipe.key) return refuse('Agent-chat bridge sent the wrong key')
+      if (hello.env.AGENT_CHAT_DIR || hello.env.AGENT_CHAT_PROJECT) return refuse(startupErrorText(null, hello.env))
       if (!await confirmPeer(hello.proc)) return refuse('Agent-chat bridge identity did not match its process')
       if (state === 'closed' || socket.destroyed) return
       proc = hello.proc
       adoptProcess(proc.pid)
+      // Accepted before the connection opens. Opening runs git and the store's folder checks, and
+      // during a mass tab restore that took longer than a bridge waits for this answer: the bridge
+      // then said the daemon "did not start" while it was up. MCP lines queue until it is open.
+      socket.write('{"ok":true}\n')
       let connection
-      try { connection = await openDaemonConnection({ env: hello.env, proc }) }
-      catch (error) { log(`connection refused: ${String(error?.message ?? error).slice(0, 200)}`); return refuse(startupErrorText(error, hello.env)) }
+      try { connection = await open({ env: hello.env, proc }) }
+      catch (error) {
+        log(`connection refused: ${String(error?.message ?? error).slice(0, 200)}`)
+        if (state === 'closed' || socket.destroyed) return
+        failure = startupErrorText(error, hello.env); state = 'failed'
+        for (const queued of pending.splice(0)) answerFailed(queued)
+        return
+      }
       if (state === 'closed' || socket.destroyed) { try { connection.service.close() } catch {} ; return }
       // The approval page starts with the first tab, like the hub sync.
       try { approvalPageFor({ stateRoot: connection.store.stateRoot, chatRoot: connection.store.root, log }) } catch (error) { log(`approval page: ${String(error?.message).slice(0, 200)}`) }
-      socket.write('{"ok":true}\n')
       served = true
       serveConnection({ ...connection, lines: relay, write: (text, callback) => socket.destroyed ? callback?.(new Error('closed')) : socket.write(text, callback) })
       // The service's start-up pass (presence, this tab's rooms) runs on the next turn, as it does
