@@ -26,7 +26,7 @@ function fixture(t) {
   let bridge = path.join(here, 'agent-chat-win.exe')
   if (!windows) { bridge = path.join(root, 'bridge'); execFileSync('cc', ['-O2', '-o', bridge, path.join(here, 'bridge.c')]) }
   const address = path.join(root, 'state', 'd', windows ? 'x.key' : 'x.sock')
-  const env = { ...process.env, AGENT_CHAT_ROOT: path.join(root, 'chats'), AGENT_CHAT_STATE_ROOT: path.join(root, 'state'), AGENT_CHAT_DAEMON_IDLE_MS: '1500' }
+  const env = { ...process.env, AGENT_CHAT_ROOT: path.join(root, 'chats'), AGENT_CHAT_STATE_ROOT: path.join(root, 'state'), AGENT_CHAT_DAEMON_IDLE_MS: '5000' }
   delete env.CLAUDE_CODE_SESSION_ID; delete env.CLAUDE_CODE_MESSAGING_SOCKET; delete env.CODEX_HOME
   // A daemon script that does nothing, so the bridge's own starts never bring one up.
   const nothing = path.join(root, 'nothing.mjs')
@@ -37,7 +37,7 @@ function fixture(t) {
     processes.forEach(child => { try { child.stdin?.end() } catch {} })
     await sleep(500)
     processes.forEach(child => { try { child.kill() } catch {} })
-    await sleep(3000) // Daemons the bridges started stop after their idle time.
+    await sleep(6500) // Daemons the bridges started stop after their idle time.
     try { fs.rmSync(root, { recursive: true, force: true }) } catch {}
   })
 

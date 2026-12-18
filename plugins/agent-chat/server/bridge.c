@@ -126,7 +126,7 @@ static size_t got;
 static void lost(void) {
   if (sock >= 0) close(sock);
   sock = -1; state = DOWN; next_try = now_ms() + retry_ms;
-  if (retry_ms < 1000) retry_ms *= 2;
+  retry_ms = retry_ms * 2 > 1000 ? 1000 : retry_ms * 2;
 }
 
 // One step toward a daemon. A daemon that is stuck behind its lock would not be helped by

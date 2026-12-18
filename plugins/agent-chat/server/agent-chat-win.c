@@ -403,7 +403,7 @@ static void lost(void) {
   EnterCriticalSection(&lock);
   if (sock != INVALID_HANDLE_VALUE) CloseHandle(sock);
   sock = INVALID_HANDLE_VALUE; state = DOWN; next_try = now_ms() + retry_ms;
-  if (retry_ms < 1000) retry_ms *= 2;
+  retry_ms = retry_ms * 2 > 1000 ? 1000 : retry_ms * 2;
   LeaveCriticalSection(&lock);
 }
 
