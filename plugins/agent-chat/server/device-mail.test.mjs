@@ -280,6 +280,23 @@ test('a post in a shared room to a name it does not have goes to its one live pl
   assert.equal(back.device, 'pc')
 })
 
+test('should NOT: a closed or unopened member of an ordinary room keeps its mail there though a namesake is live elsewhere', { timeout: 30_000 }, async t => {
+  const { devices: { mac, pc } } = await world(t)
+  await join(mac.desk, 'Lead', 'tasks'); await join(mac.desk, 'reviewer', 'tasks')
+  await mac.desk.service.call('leave_room', { room: 'tasks', agent: 'reviewer' })
+  await join(mac.tools, 'reviewer', 'dev')
+  const other = pc.addProject('garden')
+  await join(other, 'reviewer', 'shed'); await other.service.call('leave_room', { room: 'shed', agent: 'reviewer' }); await join(other, 'reviewer', 'shed')
+  await until(() => mac.sync.directory('reviewer').some(row => row.joined), 'the live namesake on the pc')
+  const sent = await mac.desk.service.call('post', { room: 'tasks', from: 'Lead', to: 'reviewer', message: 'for the room peer' })
+  assert.equal(sent.route_note, undefined); assert.equal(sent.device, undefined); assert.equal(sent.project, undefined)
+  assert.ok(mac.desk.store.history({ room: 'tasks' }).some(row => row.message === 'for the room peer'))
+  assert.ok(!mac.tools.store.history({ room: 'dev' }).some(row => row.message === 'for the room peer'))
+  // A device name matches in any case.
+  const picked = await mac.desk.service.call('post', { room: 'tasks', from: 'Lead', to: 'reviewer@PC/garden', message: 'case' })
+  assert.equal(picked.device, 'pc')
+})
+
 test('should NOT: a member of the shared room, closed, keeps its mail there though a namesake is live elsewhere', { timeout: 30_000 }, async t => {
   const { devices: { mac, pc } } = await world(t)
   await mac.desk.service.call('create_room', { room: 'bridge', title: 'Bridge', shared: true })

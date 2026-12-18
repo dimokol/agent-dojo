@@ -290,7 +290,9 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
         store.listRooms().some(({ room }) => store.sharedRoom(room) && store.remoteMembers(room).some(row => row.joined && String(row.alias).toLowerCase() === wanted))
     } catch { return true }
   }
-  // name@project or name@device/project, the address form errors and the who list print.
+  // name@project or name@device/project, the address form errors and the who list print. Project
+  // and device are the short labels agent-chat uses (a folder or device name), never a git origin
+  // like github.com/x/y, so they share the name character set.
   const ADDRESS = /^([A-Za-z0-9._-]{1,64})@(?:([A-Za-z0-9._-]{1,64})\/)?([A-Za-z0-9._-]{1,64})$/
   const parseAddress = args => {
     if (typeof args.to !== 'string' || !args.to.includes('@')) return args
@@ -303,8 +305,8 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
   // name@device/project: this machine's own name means here; another device goes through the hub.
   const deviceRoute = args => {
     const to = args.to
-    if (args.device === ownDevice()) return null
-    const rows = directRows(to).filter(row => row.device_name === args.device && row.project === args.project)
+    if (args.device.toLowerCase() === String(ownDevice()).toLowerCase()) return null
+    const rows = directRows(to).filter(row => String(row.device_name).toLowerCase() === args.device.toLowerCase() && row.project === args.project)
     if (!rows.length) throw new Error(`${to} is not on a device named ${args.device} in project ${args.project}. Nothing was sent.`)
     const row = rows.find(r => r.joined) ?? rows[0]
     refuseRemoteHandoff(row)
@@ -375,14 +377,17 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
     // not_yet_in_project while the name was live on the other device); with none it waits there.
     let shared
     try { shared = store.sharedRoom(args.room) } catch { return null }
-    if (shared && !(replyProject && leftIn(to, [replyProject]).length)) {
+    const crosses = shared && replyProject && leftIn(to, [replyProject]).length
+    // A member of this room in any state (closed, unopened, or on the other device in a shared room)
+    // keeps its mail here, whatever namesake is live elsewhere.
+    if (!crosses) {
       const lower = to.toLowerCase()
       try {
         if (store.memberships().some(row => row.room === args.room && row.agent.toLowerCase() === lower) ||
-          store.remoteMembers(args.room).some(row => String(row.alias).toLowerCase() === lower)) return null
+          (shared && store.remoteMembers(args.room).some(row => String(row.alias).toLowerCase() === lower))) return null
       } catch { return null }
-      return onlyLivePlace(to, args.from)
     }
+    if (shared && !crosses) return onlyLivePlace(to, args.from)
     // A name known in this project waits here, unless it is live nowhere here and live in one place
     // elsewhere: live beats closed.
     if (nameKnownHere(to)) return liveHere(to) ? null : onlyLivePlace(to, args.from)
@@ -1086,6 +1091,8 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
           for (const row of store.memberships()) if (recent(row)) add(row.agent, here, store.project, row.joined === true, row.room)
           for (const { project, state } of projectsHere({ root: store.root, stateRoot: store.stateRoot, current: store.project }))
             for (const [room, rs] of Object.entries(state()?.rooms ?? {})) for (const m of Object.values(rs.members ?? {})) if (typeof m?.agent === 'string' && recent(m)) add(m.agent, here, project, m.joined === true, room)
+          // Remote rows need no age filter: each device sends only joined names, closed ones from the
+          // last 14 days and handed-off ones (sync.mjs localNames, NAME_RECENT_MS).
           for (const row of currentSync()?.names?.() ?? []) add(row.alias, row.device_name, row.project, row.joined === true)
           return [...rows.values()].sort((a, b) => Number(b.state === 'live') - Number(a.state === 'live') || a.name.localeCompare(b.name) || a.address.localeCompare(b.address))
         }
