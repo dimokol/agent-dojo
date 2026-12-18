@@ -115,7 +115,7 @@ test('a name joined in two other projects needs project; a wrong project is refu
   await t3.service.call('join_room', { room: 'desk', agent: 'TrackTools', session: { id: 'tt3', runtime: 'manual' } })
   await f.worker.service.call('join_room', { room: 'pc-desk', agent: 'AnytypeDigest' })
   await assert.rejects(f.worker.service.call('post', { room: 'pc-desk', from: 'AnytypeDigest', to: 'TrackTools', message: 'x' }), error => {
-    assert.match(error.message, /^TrackTools is joined in more than one project \((dimokol\.com, third\.dev|third\.dev, dimokol\.com)\); pass project to choose\. Nothing was sent\.$/)
+    assert.match(error.message, /^TrackTools is live in more than one place: (TrackTools@dimokol\.com, TrackTools@third\.dev|TrackTools@third\.dev, TrackTools@dimokol\.com); post to one of these\. Nothing was sent\.$/)
     assert.match(error.message, ALLOWED_ERROR); return true })
   const chosen = await f.worker.service.call('post', { room: 'pc-desk', from: 'AnytypeDigest', to: 'TrackTools', project: 'third.dev', message: 'x' })
   assert.deepEqual([chosen.project, chosen.room], ['third.dev', 'desk'])
@@ -135,13 +135,15 @@ test('a name seen nowhere is held as not_yet_in_project and reaches the session 
   const f = await fixture(t)
   const posted = await f.worker.service.call('post', { room: 'tasks', from: 'Lead', to: 'FutureWorker', message: 'start on task 1' })
   assert.deepEqual(posted.delivery, [{ agent: 'FutureWorker', state: 'held', reason: 'not_yet_in_project',
-    detail: 'Nobody named FutureWorker has joined any room in this project (dimokritos.dev) yet; the mail waits until a session joins under that name. Rooms are per project.' }])
+    detail: 'Nobody has the name FutureWorker on any device; the mail waits here until a session joins under it.' }])
   const worker = f.open(f.here)
   await worker.service.call('join_room', { room: 'tasks', agent: 'FutureWorker', session: { id: 'future', runtime: 'manual' } })
   assert.deepEqual((await worker.service.call('inbox', { room: 'tasks', agent: 'FutureWorker' })).map(row => row.message), ['start on task 1'])
 })
 
-test('a name that was in this project and left is still held, even if another project has it too', async t => {
+// 2026-12-17 (reach by name): live beats closed outside the room. A name that left another room
+// here and is live in one other project goes there; before, it was held here as not_in_room.
+test('a name that was in this project and left goes to its one live place in another project', async t => {
   const f = await fixture(t)
   const local = f.open(f.here)
   await local.service.call('create_room', { room: 'side', title: 'side' })
@@ -149,7 +151,8 @@ test('a name that was in this project and left is still held, even if another pr
   await local.service.call('leave_room', { room: 'side', agent: 'TrackTools' })
   await f.worker.service.call('join_room', { room: 'pc-desk', agent: 'AnytypeDigest' })
   const posted = await f.worker.service.call('post', { room: 'pc-desk', from: 'AnytypeDigest', to: 'TrackTools', message: 'report' })
-  assert.deepEqual(posted.delivery.map(row => [row.agent, row.state, row.reason]), [['TrackTools', 'held', 'not_in_room']])
+  assert.deepEqual([posted.project, posted.room], ['dimokol.com', 'pc-desk'])
+  assert.equal(posted.route_note, ROUTED('TrackTools'))
   // A name only seen as a sender in this project's log counts as known too.
   const there = await f.open(f.here)
   await there.service.call('join_room', { room: 'side', agent: 'HandPen', session: { id: 'hp-here', runtime: 'manual' } })

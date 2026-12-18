@@ -23,7 +23,7 @@ import { shownInInbox, transcriptOf } from './transcript-receipts.mjs'
 import { clearRing, defaultWakeDir, sweepWakeFiles, wakeMode } from './wake-ring.mjs'
 import { syncFor } from './sync.mjs'
 import { grantsFor, sessionOf } from './grants-local.mjs'
-import { roomElsewhere, nameElsewhere, projectRootOf } from './other-projects.mjs'
+import { roomElsewhere, nameElsewhere, projectRootOf, projects as projectsHere } from './other-projects.mjs'
 import { readHandoffs, handoffChain, handoffRefusal, clearHandoffs } from './handoffs.mjs'
 export { projectRoot } from './project-scope.mjs'
 const { createStore, defaultChatRoot } = await import('./store.mjs')
@@ -252,7 +252,7 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
     if (rows.some(row => row.joined)) rows = rows.filter(row => row.joined)
     else if (!closed) rows = rows.filter(row => (row.handoff && row.project === store.project) || wroteBefore(row, from))
     const places = [...new Map(rows.map(row => [`${row.device}/${row.project}`, row])).values()]
-    if (places.length > 1) throw new Error(`${to} is joined in more than one project (${places.slice(0, 3).map(row => `${row.project} on ${row.device_name}`).join(', ')}); pass project to choose. Nothing was sent.`)
+    if (places.length > 1) throw ambiguous(to, places.map(row => addressOf(row.alias, row.project, row.device_name)))
     refuseRemoteHandoff(places[0])
     return places.length ? { direct: true, device: places[0].device, device_name: places[0].device_name, project: places[0].project, joined: places[0].joined } : null
   }
@@ -260,11 +260,65 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
     const row = directRows(to).find(entry => !entry.joined && !entry.handoff)
     return row ? ` A session of that name closed on ${row.device_name} (project ${row.project}); pass project to send it there instead.` : ''
   }
+  // Addresses for a name in an error or the who list: name@device/project, or name@project when
+  // this machine has no sync engine (no device name to give).
+  const ownDevice = () => { try { return currentSync()?.device?.name ?? null } catch { return null } }
+  const addressOf = (name, project, device = ownDevice()) => device ? `${name}@${device}/${project}` : `${name}@${project}`
+  const ambiguous = (to, addresses) => new Error(`${to} is live in more than one place: ${[...new Set(addresses)].slice(0, 5).join(', ')}; post to one of these. Nothing was sent.`)
+  // Every place a name is joined now outside this project: other projects on this machine (their
+  // own rooms, or shared rooms) and other devices (the hub's directory), one row per device and project.
+  const livePlaces = (to, from) => {
+    const local = joinedElsewhere(to), places = new Map()
+    for (const row of local) if (!places.has(`local/${row.project}`)) places.set(`local/${row.project}`, { address: addressOf(to, row.project), route: { project: row.project, room: pickRoom(local.filter(r => r.project === row.project), null) } })
+    for (const row of directRows(to).filter(r => r.joined)) {
+      const id = `${row.device}/${row.project}`
+      if (!places.has(id)) places.set(id, { address: addressOf(row.alias, row.project, row.device_name), route: { direct: true, device: row.device, device_name: row.device_name, project: row.project, joined: true } })
+    }
+    return [...places.values()]
+  }
+  // A bare name nobody holds in this room or project: its one live place, if it has exactly one.
+  const onlyLivePlace = (to, from) => {
+    const live = livePlaces(to, from)
+    if (live.length > 1) throw ambiguous(to, live.map(row => row.address))
+    if (live.length) refuseRemoteHandoff(directRows(to).find(row => row.device === live[0].route.device && row.project === live[0].route.project))
+    return live[0]?.route ?? null
+  }
+  // Joined now in a room of this project, on this machine or (shared rooms) on another device.
+  const liveHere = to => {
+    const wanted = String(to).toLowerCase()
+    try {
+      return store.memberships().some(row => row.joined && row.agent.toLowerCase() === wanted) ||
+        store.listRooms().some(({ room }) => store.sharedRoom(room) && store.remoteMembers(room).some(row => row.joined && String(row.alias).toLowerCase() === wanted))
+    } catch { return true }
+  }
+  // name@project or name@device/project, the address form errors and the who list print. Project
+  // and device are the short labels agent-chat uses (a folder or device name), never a git origin
+  // like github.com/x/y, so they share the name character set.
+  const ADDRESS = /^([A-Za-z0-9._-]{1,64})@(?:([A-Za-z0-9._-]{1,64})\/)?([A-Za-z0-9._-]{1,64})$/
+  const parseAddress = args => {
+    if (typeof args.to !== 'string' || !args.to.includes('@')) return args
+    const match = ADDRESS.exec(args.to)
+    if (!match) throw new Error('invalid to: use name, name@project or name@device/project')
+    const [, to, device, project] = match
+    if (args.project !== undefined && args.project !== project) throw new Error('invalid to: its project differs from project')
+    return { ...args, to, project, ...(device ? { device } : {}) }
+  }
+  // name@device/project: this machine's own name means here; another device goes through the hub.
+  const deviceRoute = args => {
+    const to = args.to
+    if (args.device.toLowerCase() === String(ownDevice()).toLowerCase()) return null
+    const rows = directRows(to).filter(row => String(row.device_name).toLowerCase() === args.device.toLowerCase() && row.project === args.project)
+    if (!rows.length) throw new Error(`${to} is not on a device named ${args.device} in project ${args.project}. Nothing was sent.`)
+    const row = rows.find(r => r.joined) ?? rows[0]
+    refuseRemoteHandoff(row)
+    return { direct: true, device: row.device, device_name: row.device_name, project: row.project, joined: row.joined }
+  }
   const crossRoute = args => {
     const to = args.to
     if (typeof to !== 'string' || isBroadcast(to)) return null
     identifier(to, 'to')
     if (args.project !== undefined) identifier(args.project, 'project')
+    if (args.device !== undefined) { identifier(args.device, 'device'); const routed = deviceRoute(args); if (routed) return routed }
     if (args.project !== undefined && args.project !== store.project) {
       const seen = seenElsewhere(to).filter(row => row.project === args.project), rows = seen.filter(row => row.joined)
       if (rows.some(row => row.local)) return { project: args.project, room: pickRoom(rows.filter(row => row.local), args.room) }
@@ -319,15 +373,32 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
     }
     // A post in a shared room stays there: a name not known yet may be a session on another device
     // that joins later. Only project, or a reply to mail that came from elsewhere, crosses.
-    try { if (store.sharedRoom(args.room) && !(replyProject && leftIn(to, [replyProject]).length)) return null } catch { return null }
-    if (nameKnownHere(to)) return null
+    // A member of the shared room (live or not) is reached there. A name the room doesn't have goes
+    // to its one live place elsewhere (2026-12-17: such a post was held in the room as
+    // not_yet_in_project while the name was live on the other device); with none it waits there.
+    let shared
+    try { shared = store.sharedRoom(args.room) } catch { return null }
+    const crosses = shared && replyProject && leftIn(to, [replyProject]).length
+    // A member of this room in any state (closed, unopened, or on the other device in a shared room)
+    // keeps its mail here, whatever namesake is live elsewhere.
+    if (!crosses) {
+      const lower = to.toLowerCase()
+      try {
+        if (store.memberships().some(row => row.room === args.room && row.agent.toLowerCase() === lower) ||
+          (shared && store.remoteMembers(args.room).some(row => String(row.alias).toLowerCase() === lower))) return null
+      } catch { return null }
+    }
+    if (shared && !crosses) return onlyLivePlace(to, args.from)
+    // A name known in this project waits here, unless it is live nowhere here and live in one place
+    // elsewhere: live beats closed.
+    if (nameKnownHere(to)) return liveHere(to) ? null : onlyLivePlace(to, args.from)
     const seen = seenElsewhere(to), rows = seen.filter(row => row.joined), local = rows.filter(row => row.local)
     const projects = [...new Set((local.length ? local : rows).map(row => row.project))]
-    if (local.length && projects.length > 1) throw new Error(`${to} is joined in more than one project (${projects.slice(0, 3).join(', ')}); pass project to choose. Nothing was sent.`)
+    if (local.length && projects.length > 1) throw ambiguous(to, projects.map(project => addressOf(to, project)))
     if (local.length) return { project: projects[0], room: pickRoom(local, args.room) }
     const direct = directRoute(to, { from: args.from })
     if (direct) return direct
-    if (projects.length > 1) throw new Error(`${to} is joined in more than one project (${projects.slice(0, 3).join(', ')}); pass project to choose. Nothing was sent.`)
+    if (projects.length > 1) throw ambiguous(to, projects.map(project => addressOf(to, project)))
     if (projects.length) return { project: projects[0], room: pickRoom(rows, args.room) }
     const left = leftIn(to, seen.map(row => row.project)), chosen = left.find(row => row.project === replyProject) ?? left[0]
     if (left.length > 1 && chosen.project !== replyProject) throw new Error(`${to} left or closed in more than one project (${left.slice(0, 3).map(row => row.project).join(', ')}); pass project to choose. Nothing was sent.`)
@@ -911,6 +982,7 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
           bindings.delete(key(args.room, args.agent)); return result
         }
         case 'post': {
+          args = parseAddress(args)
           const earlier = checkBoundAlias(args.room, args.from)
           if (!bindings.has(key(args.room, args.from))) requireRecognisedNative(meta)
           const route = crossRoute(args)
@@ -967,7 +1039,7 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
                 : absent === 'closed'
                 ? { agent: current, state: 'held', reason: 'closed', detail: 'Its tab closed; the mail waits until that name is back in this room.' }
                 : nameKnownHere(to) ? { agent: current, state: 'held', reason: 'not_in_room', detail: 'Not in this room now (left, elsewhere or never joined); the mail waits until that name is back in it.' }
-                : { agent: current, state: 'held', reason: 'not_yet_in_project', detail: `Nobody named ${to} has joined any room in this project (${store.project}) yet; the mail waits until a session joins under that name. Rooms are per project.${store.sharedRoom(args.room) ? '' : closedThere(to)}` }),
+                : { agent: current, state: 'held', reason: 'not_yet_in_project', detail: (seenElsewhere(to).length || directRows(to).length) ? `Nobody named ${to} has joined any room in this project (${store.project}) yet; the mail waits until a session joins under that name. Rooms are per project.${store.sharedRoom(args.room) ? '' : closedThere(to)}` : `Nobody has the name ${to} on any device; the mail waits here until a session joins under it.` }),
                 ...(renamed ? { note: `sent to ${current} (renamed from ${to})` } : {}) })
             }
           } catch { delivery = [{ agent: null, state: 'held', reason: 'not_run', detail: 'Delivery did not run; the post is stored and is routed on the next post or read in this room.' }] }
@@ -1007,6 +1079,24 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
             }
             return rows
           }
+        case 'who': {
+          if (args.name !== undefined) identifier(args.name, 'name')
+          const wanted = args.name?.toLowerCase(), here = ownDevice() ?? 'this machine', rows = new Map()
+          const recent = row => row.joined || Math.max(row.owner_since ?? 0, ...(row.ring_times ?? [])) >= Date.now() - 14 * 86400_000
+          const add = (name, device, project, live, room) => {
+            if (wanted && name.toLowerCase() !== wanted) return
+            const id = `${name.toLowerCase()}/${device}/${project}`, had = rows.get(id)
+            if (had && (had.state === 'live' || !live)) return
+            rows.set(id, { name, address: addressOf(name, project, device === here ? ownDevice() : device), device, project, state: live ? 'live' : 'closed', ...(room ? { room } : {}) })
+          }
+          for (const row of store.memberships()) if (recent(row)) add(row.agent, here, store.project, row.joined === true, row.room)
+          for (const { project, state } of projectsHere({ root: store.root, stateRoot: store.stateRoot, current: store.project }))
+            for (const [room, rs] of Object.entries(state()?.rooms ?? {})) for (const m of Object.values(rs.members ?? {})) if (typeof m?.agent === 'string' && recent(m)) add(m.agent, here, project, m.joined === true, room)
+          // Remote rows need no age filter: each device sends only joined names, closed ones from the
+          // last 14 days and handed-off ones (sync.mjs localNames, NAME_RECENT_MS).
+          for (const row of currentSync()?.names?.() ?? []) add(row.alias, row.device_name, row.project, row.joined === true)
+          return [...rows.values()].sort((a, b) => Number(b.state === 'live') - Number(a.state === 'live') || a.name.localeCompare(b.name) || a.address.localeCompare(b.address))
+        }
         case 'members': {
           const rows = await memberReport(args.room)
           if (!store.sharedRoom(args.room)) return rows
@@ -1068,7 +1158,7 @@ const MAYBE_SEEN = 'Mail marked maybe_seen may have been shown to you before a r
 const NOT_JOINED = 'Not joined to this room from this tab; call join_room first. Your chat name can differ from the tab name; members lists the names in a room.'
 // Errors the caller can act on pass through word for word. Each is a fixed text, so no path,
 // record or stack can reach the client through them.
-export const ALLOWED_ERROR = /^([A-Za-z0-9._-]+ isn't in room [A-Za-z0-9._-]+; it's joined in [A-Za-z0-9 ,._-]+\. Post there\. Nothing was sent\.|[A-Za-z0-9._-]+ is on [A-Za-z0-9._-]+, and this machine is not connected to the agent-chat hub\. Nothing was sent\.|[A-Za-z0-9._-]+ is not joined in any room of project [A-Za-z0-9._-]+\. Nothing was sent\.|[A-Za-z0-9._-]+ (is joined|left or closed) in more than one project \([A-Za-z0-9 ,._-]+\); pass project to choose\. Nothing was sent\.|project [A-Za-z0-9._-]+ was not found\. Nothing was sent\.|join a room in [A-Za-z0-9._-]+ first, so a reply from [A-Za-z0-9._-]+ can reach you\. Nothing was sent\.|[A-Za-z0-9._-]+ handed off to [A-Za-z0-9._-]+ on [0-9-]+(; post to [A-Za-z0-9._-]+|, which closed itself with no successor)\. Nothing was sent\.|[A-Za-z0-9._-]+ closed itself on [0-9-]+ with no successor\. Nothing was sent\.|[A-Za-z0-9._-]+ (is reachable only in|left|closed in) shared room [A-Za-z0-9._-]+ of project [A-Za-z0-9._-]+, and the hub does not carry mail from another project yet; post from a session joined there\. Nothing was sent\.|[A-Za-z0-9._-]+ has never been in this project \([A-Za-z0-9._-]+\)\. It (is|left or closed) in [A-Za-z0-9 ,._-]+; rooms are per project\. Nothing was sent\.|[Ii]nvalid [A-Za-z0-9 .;:_-]+|Unsupported runtime|message_ids required|room case variant conflicts with [A-Za-z0-9._-]+|recipient is joined; it reads its own mail|message not (open for this recipient|pending for this session)|message must contain 1 to 200000 characters|title must contain 1 to 200 characters|idempotency key reused with different message|a broadcast must say whether it wakes anyone: set to for a peer who should act, urgent: true to wake everyone joined, or fyi: true for a note that may wait|name is owned by another session already joined or reserved|name is reserved for its previous owner|name collision with another owner|[A-Za-z0-9._-]+ belongs to another live session; join under another name|Use canonical name or explicitly rename this session|you post as [A-Za-z0-9._-]+ here; use from: [A-Za-z0-9._-]+ \(or join_room with a new name to rename\)|Register only your own native session|Native [A-Za-z0-9 .;:_-]+|join_room on this MCP connection first|Not joined to this room from this tab; call join_room first[A-Za-z0-9 .;:_-]*|session is not joined as this agent|agent alias [A-Za-z0-9 .;:_-]+|room (does not exist|already exists)|MCP connection is closed|unknown (tool|method)|unsafe (directory|file) ownership or permissions)$/
+export const ALLOWED_ERROR = /^([A-Za-z0-9._-]+ is live in more than one place: [A-Za-z0-9@/ ,._-]+; post to one of these\. Nothing was sent\.|[A-Za-z0-9._-]+ is not on a device named [A-Za-z0-9._-]+ in project [A-Za-z0-9._-]+\. Nothing was sent\.|[A-Za-z0-9._-]+ isn't in room [A-Za-z0-9._-]+; it's joined in [A-Za-z0-9 ,._-]+\. Post there\. Nothing was sent\.|[A-Za-z0-9._-]+ is on [A-Za-z0-9._-]+, and this machine is not connected to the agent-chat hub\. Nothing was sent\.|[A-Za-z0-9._-]+ is not joined in any room of project [A-Za-z0-9._-]+\. Nothing was sent\.|[A-Za-z0-9._-]+ (is joined|left or closed) in more than one project \([A-Za-z0-9 ,._-]+\); pass project to choose\. Nothing was sent\.|project [A-Za-z0-9._-]+ was not found\. Nothing was sent\.|join a room in [A-Za-z0-9._-]+ first, so a reply from [A-Za-z0-9._-]+ can reach you\. Nothing was sent\.|[A-Za-z0-9._-]+ handed off to [A-Za-z0-9._-]+ on [0-9-]+(; post to [A-Za-z0-9._-]+|, which closed itself with no successor)\. Nothing was sent\.|[A-Za-z0-9._-]+ closed itself on [0-9-]+ with no successor\. Nothing was sent\.|[A-Za-z0-9._-]+ (is reachable only in|left|closed in) shared room [A-Za-z0-9._-]+ of project [A-Za-z0-9._-]+, and the hub does not carry mail from another project yet; post from a session joined there\. Nothing was sent\.|[A-Za-z0-9._-]+ has never been in this project \([A-Za-z0-9._-]+\)\. It (is|left or closed) in [A-Za-z0-9 ,._-]+; rooms are per project\. Nothing was sent\.|[Ii]nvalid [A-Za-z0-9 .;:_-]+|Unsupported runtime|message_ids required|room case variant conflicts with [A-Za-z0-9._-]+|recipient is joined; it reads its own mail|message not (open for this recipient|pending for this session)|message must contain 1 to 200000 characters|title must contain 1 to 200 characters|idempotency key reused with different message|a broadcast must say whether it wakes anyone: set to for a peer who should act, urgent: true to wake everyone joined, or fyi: true for a note that may wait|name is owned by another session already joined or reserved|name is reserved for its previous owner|name collision with another owner|[A-Za-z0-9._-]+ belongs to another live session; join under another name|Use canonical name or explicitly rename this session|you post as [A-Za-z0-9._-]+ here; use from: [A-Za-z0-9._-]+ \(or join_room with a new name to rename\)|Register only your own native session|Native [A-Za-z0-9 .;:_-]+|join_room on this MCP connection first|Not joined to this room from this tab; call join_room first[A-Za-z0-9 .;:_-]*|session is not joined as this agent|agent alias [A-Za-z0-9 .;:_-]+|room (does not exist|already exists)|MCP connection is closed|unknown (tool|method)|unsafe (directory|file) ownership or permissions)$/
 export function transientError(error) {
   return ['CHAT_PRESENCE_UNAVAILABLE', 'CHAT_CLAUDE_LIFECYCLE_UNAVAILABLE'].includes(error?.code) ||
     error?.errcode === 5 || /database is locked/.test(error?.message ?? '')

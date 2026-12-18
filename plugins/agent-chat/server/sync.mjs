@@ -444,6 +444,11 @@ export function createSync({ stateRoot, chatRoot, now = Date.now, retryMs = 30_0
     flush: () => flushOutbox(),
     // A name was joined here: the hub hears at once, since it takes direct mail only from a name it lists.
     nudge() { nudged = true; abort?.abort() },
+    // Every name held on other devices, for the who list: the same rows directory gives per name.
+    names() {
+      return Object.entries(directory).filter(([id]) => devices[id] !== undefined || !Object.keys(devices).length).flatMap(([id, entry]) =>
+        (entry.names ?? []).map(row => ({ device: id, device_name: entry.name ?? id, alias: row.alias, project: row.project, joined: row.joined, ...(row.handoff ? { handoff: row.handoff } : {}) })))
+    },
     // Where a name is held on other devices: [{ device, device_name, project, joined, handoff }].
     directory(alias) {
       const wanted = String(alias).toLowerCase()

@@ -18,6 +18,7 @@ export const tools = [
     { ...identity, after_cursor: integer, session: { type: 'object', properties: { id: string,
       runtime: { enum: ['codex', 'claude', 'manual'] }, endpoint: string, profileHome: string }, required: ['id', 'runtime'], additionalProperties: false } }, ['room', 'agent']),
   define('rename_session', 'Rename yourself across this project\'s rooms; room and agent default to your joined identity. Old names stay reserved for at least seven days and until their unread direct mail is received.', {...identity,name:string}, ['name']),
+  define('who', 'List agents by name across every project on this machine and on other devices: address (name@device/project, usable as to), device, project, live or closed, and the room when it is on this machine. Live first; name filters to one name.', { name: { type: 'string' } }),
   define('members', 'List a room\'s members with their name, runtime, whether a message would wake them now, and when they were last seen.', room, ['room']),
   define('unread', 'List unread and delivered mail across this project by recipient, including closed sessions, without reading or taking over any of it.'),
   define('dismiss', 'Only when the user asks: mark open mail to a closed, left or never-joined recipient in this room as handled. You need not be in the room, and dismiss never joins you. The log keeps every message, and a recipient joined anywhere in the project reads its own mail. Without message_ids it covers all of that recipient\'s open mail here.',
