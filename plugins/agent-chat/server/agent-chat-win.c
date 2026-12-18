@@ -5,7 +5,8 @@
 //       named pipe and writes its name and a random key to <keyfile>, inside the private daemon
 //       folder. The bridge reads both, checks that the pipe's server runs as this user, and sends
 //       the key in its hello: reading the key takes the folder's ACL, as the Unix socket's 0600
-//       does on macOS. Starts the daemon when nothing answers.
+//       does on macOS. Starts the daemon when nothing answers, and never gives up on it: while
+//       there is none the tab's lines wait, then get the bridge's own answers (bridge-core.h).
 //   agent-chat-win wake
 //       The asyncRewake waiter (the Windows wake.sh). Serves \\.\pipe\agent-chat-wake-<claude>-<me>
 //       to this user only and blocks on it and on the Claude process together, so it exits as soon
@@ -47,6 +48,7 @@ static int write_handle(HANDLE h, const char *data, size_t len) {
   return 0;
 }
 static int out_write(const char *data, size_t len) { return write_handle(out_handle, data, len); }
+static long long now_ms(void) { return (long long)GetTickCount64(); }
 
 static char *utf8(const wchar_t *w) {
   int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
@@ -389,45 +391,70 @@ static void spawn_daemon(void) {
   free(node8); free(daemon8); free(key8); free(line.data); free(command);
 }
 
-// Connects, starting the daemon when nothing answers, and completes the hello. A refusal from the
-// daemon is final: its text goes to stderr.
-static HANDLE open_daemon(int wait_ms) {
-  int spawned = 0;
-  HANDLE event = CreateEventW(NULL, TRUE, FALSE, NULL);
-  for (int waited = 0; ; waited += 50) {
-    HANDLE h = try_connect();
-    if (h != INVALID_HANDLE_VALUE) {
-      buf_t message = keyed_hello();
-      int sent = pipe_write(h, message.data, message.len) == 0;
-      free(message.data);
-      if (sent) {
-        char reply[8192]; size_t got = 0;
-        ULONGLONG deadline = GetTickCount64() + HELLO_REPLY_MS;
-        while (got < sizeof reply - 1) {
-          ULONGLONG now = GetTickCount64();
-          if (now >= deadline) { CloseHandle(h); CloseHandle(event); return INVALID_HANDLE_VALUE; }
-          int n = pipe_read(h, reply + got, 1, (DWORD)(deadline - now), event);
-          if (n == 0) continue;
-          if (n < 0) break;
-          got++;
-          if (reply[got - 1] == '\n') break;
-        }
-        reply[got] = 0;
-        if (got && strncmp(reply, "{\"ok\":true}", 11) == 0) { CloseHandle(event); return h; }
-        if (strncmp(reply, "{\"error\":", 9) == 0) {
-          char *text = reply + 10, *end = strrchr(text, '"');
-          if (end) *end = 0;
-          json_unescape(text);
-          fprintf(stderr, "%s\n", text);
-          exit(1);
-        }
-      }
-      CloseHandle(h); // A daemon that closed mid-hello (stopping): try again.
+// The connection to the daemon: none (retry at next_try), hello sent and waiting for its answer,
+// or up. Only the main thread changes it, under lock; the stdin thread reads it under lock.
+enum { DOWN, HELLO, UP };
+static int state = DOWN;
+static long long next_try, retry_ms = 50, hello_deadline, last_spawn = -1, spawn_gap;
+static char reply[8192];
+static size_t got;
+
+static void lost(void) {
+  EnterCriticalSection(&lock);
+  if (sock != INVALID_HANDLE_VALUE) CloseHandle(sock);
+  sock = INVALID_HANDLE_VALUE; state = DOWN; next_try = now_ms() + retry_ms;
+  if (retry_ms < 1000) retry_ms *= 2;
+  LeaveCriticalSection(&lock);
+}
+
+// One step toward a daemon. A daemon that is stuck behind its lock would not be helped by
+// another one, so a start happens only when nothing answers at all, at growing intervals.
+static void try_daemon(void) {
+  long long now = now_ms();
+  HANDLE h = try_connect();
+  if (h != INVALID_HANDLE_VALUE) {
+    buf_t message = keyed_hello();
+    int sent = pipe_write(h, message.data, message.len) == 0;
+    free(message.data);
+    if (sent) {
+      EnterCriticalSection(&lock); sock = h; state = HELLO; LeaveCriticalSection(&lock);
+      got = 0; hello_deadline = now + HELLO_REPLY_MS;
+      return;
     }
-    if (!spawned) { spawn_daemon(); spawned = 1; }
-    if (waited >= wait_ms) { CloseHandle(event); return INVALID_HANDLE_VALUE; }
-    Sleep(50);
+    CloseHandle(h);
   }
+  if (last_spawn < 0 || now - last_spawn >= spawn_gap) {
+    if (last_spawn >= 0 && spawn_gap < 60000) spawn_gap *= 2;
+    spawn_daemon(); last_spawn = now;
+  }
+  lost();
+}
+
+// Waits briefly for the hello's answer. {"ok":true} brings the connection up and sends what
+// waited; a refusal from the daemon is final and its text goes to stderr.
+static void hello_wait(HANDLE event) {
+  if (now_ms() >= hello_deadline) { lost(); return; }
+  int n = pipe_read(sock, reply + got, 1, 100, event);
+  if (n == 0) return;
+  if (n < 0) { lost(); return; } // A daemon that closed mid-hello (stopping): try again.
+  if (reply[got++] != '\n' && got < sizeof reply - 1) return;
+  reply[got] = 0;
+  if (strncmp(reply, "{\"ok\":true}", 11) == 0) {
+    EnterCriticalSection(&lock);
+    state = UP; retry_ms = 50; last_spawn = -1; spawn_gap = respawn_ms();
+    if (held.len) { track(held.data, held.len, 1); pipe_write(sock, held.data, held.len); }
+    daemon_back();
+    LeaveCriticalSection(&lock);
+    return;
+  }
+  if (strncmp(reply, "{\"error\":", 9) == 0) {
+    char *text = reply + 10, *end = strrchr(text, '"');
+    if (end) *end = 0;
+    json_unescape(text);
+    fprintf(stderr, "%s\n", text);
+    exit(1);
+  }
+  lost();
 }
 
 // Tab -> daemon. Only whole lines go to the daemon, so a reconnect never splits a request.
@@ -444,16 +471,18 @@ static DWORD WINAPI stdin_thread(LPVOID unused) {
     if (!newline) continue;
     size_t whole = (size_t)(newline - pending_in.data) + 1;
     EnterCriticalSection(&lock);
-    // Tracked before the write: a call that never reaches the daemon fails at the reconnect too.
-    track(pending_in.data, whole, 1);
-    pipe_write(sock, pending_in.data, whole); // A failed write: the reader notices and reconnects.
+    if (state == UP) {
+      // Tracked before the write: a call that never reaches the daemon fails at the reconnect too.
+      track(pending_in.data, whole, 1);
+      pipe_write(sock, pending_in.data, whole); // A failed write: the reader notices and reconnects.
+    } else hold(pending_in.data, whole);
     LeaveCriticalSection(&lock);
     memmove(pending_in.data, pending_in.data + whole, pending_in.len - whole); pending_in.len -= whole;
   }
   // The tab closed its side. Pass on a last partial line; the main thread finishes once the
   // daemon has answered what is in flight.
   EnterCriticalSection(&lock);
-  if (pending_in.len) { buf_add(&pending_in, "\n", 1); track(pending_in.data, pending_in.len, 1); pipe_write(sock, pending_in.data, pending_in.len); }
+  if (pending_in.len && state == UP) { buf_add(&pending_in, "\n", 1); track(pending_in.data, pending_in.len, 1); pipe_write(sock, pending_in.data, pending_in.len); }
   LeaveCriticalSection(&lock);
   InterlockedExchange(&stdin_done, 1);
   return 0;
@@ -462,17 +491,25 @@ static DWORD WINAPI stdin_thread(LPVOID unused) {
 static int cmd_bridge(wchar_t *key, wchar_t *node, wchar_t *daemon) {
   key_path = key; node_path = node; daemon_path = daemon;
   build_hello();
+  local_setup();
+  spawn_gap = respawn_ms();
+  down_since = now_ms();
   InitializeCriticalSection(&lock);
-  sock = open_daemon(15000);
-  if (sock == INVALID_HANDLE_VALUE) die("the shared daemon did not start");
   HANDLE reader = CreateThread(NULL, 64 * 1024, stdin_thread, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
   if (!reader) die("cannot start the input thread");
   HANDLE event = CreateEventW(NULL, TRUE, FALSE, NULL);
   buf_t out = {0};
   char chunk[65536];
-  ULONGLONG window = GetTickCount64(); int reconnects = 0;
   ULONGLONG drain_deadline = 0;
   for (;;) {
+    if (state != UP) {
+      if (stdin_done) return 0; // The tab is gone; nothing waits for an answer.
+      EnterCriticalSection(&lock); local_pass(); LeaveCriticalSection(&lock);
+      if (state == HELLO) { hello_wait(event); continue; }
+      if (now_ms() >= next_try) try_daemon();
+      if (state == DOWN) { long long until = next_try - now_ms(); Sleep(until <= 0 ? 0 : until > 100 ? 100 : (DWORD)until); }
+      continue;
+    }
     if (stdin_done) {
       EnterCriticalSection(&lock); size_t open_calls = pending.len; LeaveCriticalSection(&lock);
       if (!drain_deadline) drain_deadline = GetTickCount64() + 30000;
@@ -492,18 +529,15 @@ static int cmd_bridge(wchar_t *key, wchar_t *node, wchar_t *daemon) {
       }
       continue;
     }
-    // The daemon went away. At most five reconnects a minute: a daemon that keeps failing ends here.
+    // The daemon went away. A reply cut off mid-line would glue onto the next one; end it, then
+    // fail the unanswered calls and connect again, starting a daemon at once if none answers.
     EnterCriticalSection(&lock);
-    CloseHandle(sock); sock = INVALID_HANDLE_VALUE;
-    if (GetTickCount64() - window > 60000) { window = GetTickCount64(); reconnects = 0; }
+    CloseHandle(sock); sock = INVALID_HANDLE_VALUE; state = DOWN;
     if (!last_out_newline) { out_write("\n", 1); last_out_newline = 1; }
     out.len = 0;
     fail_pending();
-    if (stdin_done) { LeaveCriticalSection(&lock); return 0; }
-    if (++reconnects > 5) die("the shared daemon keeps failing");
-    sock = open_daemon(15000);
+    retry_ms = 50; next_try = 0; down_since = now_ms();
     LeaveCriticalSection(&lock);
-    if (sock == INVALID_HANDLE_VALUE) die("the shared daemon did not restart");
   }
 }
 

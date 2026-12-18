@@ -324,6 +324,9 @@ put its own page at your machine's address, can still cheat.
 
 - The agent can't see the tools: restart Claude Code, or `/mcp` and reconnect agent-chat. If
   `/mcp` shows it failed, check Node (`node --version`) and that `npm` is on your `PATH`.
+- A call answers "Agent-chat is still starting": the shared daemon didn't answer within 20 s,
+  which happens when many tabs restore at once on a busy machine. The bridge keeps trying; once
+  the daemon answers, the next call works and Claude fetches the tool list again by itself.
 - Mail to another project: a name joined in exactly one other project gets the mail there, and
   the post's `route_note` says where; replies come back. A name that left its rooms there, or whose
   tab closed, has its mail held in its last room (`held`, reason `left` or `closed`), and one whose restored tab isn't opened yet

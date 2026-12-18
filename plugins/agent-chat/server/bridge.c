@@ -3,12 +3,13 @@
 //   agent-chat-bridge <socket> <node> <daemon.mjs>
 //
 // Claude or Codex starts this in place of server.mjs. It connects to <socket>, starting
-// `<node> <daemon.mjs> <socket>` detached when nothing answers, sends one hello line (its PID, its
-// parent's PID, its folder and the HELLO_ENV keys), waits for {"ok":true}, then copies MCP lines
-// between stdio and the socket. If the daemon goes away it reconnects, starting a new one, and
-// answers each call that was in flight with an error, so a crash fails those calls instead of
-// leaving them waiting, and the tab keeps its agent-chat. Its parent stays the tab, which is how
-// the daemon recognises the session, exactly as a server.mjs started by the tab would.
+// `<node> <daemon.mjs> <socket>` detached when nothing answers (and again every so often while
+// nothing does), sends one hello line (its PID, its parent's PID, its folder and the HELLO_ENV
+// keys), waits for {"ok":true}, then copies MCP lines between stdio and the socket. It never gives
+// up on the daemon: if it goes away the bridge answers each call that was in flight with an error
+// and connects again, and while there is none the tab's lines wait, then get the bridge's own
+// answers (bridge-core.h). Its parent stays the tab, which is how the daemon recognises the
+// session, exactly as a server.mjs started by the tab would.
 //
 // Build: cc -O2 -o agent-chat-bridge bridge.c (bridge-core.h next to it)
 #include <errno.h>
@@ -31,7 +32,7 @@
 static const char *DAEMON_ENV[] = {"PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "SHELL",
   "AGENT_CHAT_ROOT", "AGENT_CHAT_STATE_ROOT", "AGENT_CHAT_DAEMON_IDLE_MS", NULL};
 
-#define HELLO_REPLY_S 20
+#define HELLO_REPLY_MS 20000
 
 static const char *socket_path, *node_path, *daemon_path;
 static char *hello;
@@ -108,50 +109,63 @@ static void spawn_daemon(void) {
   _exit(127);
 }
 
-// Calls sent to the daemon and not answered yet, by the raw JSON text of their id.
+static long long now_ms(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
 
-static void pause_ms(int ms) { struct timespec t = {ms / 1000, (long)(ms % 1000) * 1000000L}; nanosleep(&t, NULL); }
+// The connection to the daemon: none (retry at next_try), hello sent and waiting for its answer,
+// or up.
+enum { DOWN, HELLO, UP };
+static int state = DOWN, sock = -1;
+static long long next_try, retry_ms = 50, hello_deadline, last_spawn = -1, spawn_gap;
+static char reply[8192];
+static size_t got;
 
-// Connects, starting the daemon when nothing listens, and completes the hello. Returns the socket,
-// or -1 after the deadline. A refusal from the daemon is final: its text goes to stderr.
-static int open_daemon(int wait_ms) {
-  int spawned = 0;
-  for (int waited = 0; ; waited += 50) {
-    int fd = try_connect();
-    if (fd >= 0) {
-      if (write_all(fd, hello, hello_len) != 0) { close(fd); fd = -1; }
-      else {
-        char reply[8192]; size_t got = 0;
-        // The daemon answers once it has opened this tab's project; one that never does is stuck.
-        time_t deadline = time(NULL) + HELLO_REPLY_S;
-        while (got < sizeof reply - 1) {
-          struct pollfd ready = {fd, POLLIN, 0};
-          int left = (int)(deadline - time(NULL));
-          if (left <= 0 || poll(&ready, 1, left * 1000) == 0) { close(fd); return -1; }
-          ssize_t n = read(fd, reply + got, 1);
-          if (n < 0 && errno == EINTR) continue;
-          if (n <= 0) break;
-          got++;
-          if (reply[got - 1] == '\n') break;
-        }
-        reply[got] = 0;
-        if (got && strncmp(reply, "{\"ok\":true}", 11) == 0) return fd;
-        close(fd);
-        if (strncmp(reply, "{\"error\":", 9) == 0) {
-          // The daemon's text is JSON from JSON.stringify; print it as plain text.
-          char *text = reply + 10, *end = strrchr(text, '"');
-          if (end) *end = 0;
-          json_unescape(text);
-          fprintf(stderr, "%s\n", text);
-          exit(1);
-        }
-        fd = -1; // A daemon that closed mid-hello (stopping): try again.
-      }
-    }
-    if (!spawned && (errno == ENOENT || errno == ECONNREFUSED || fd < 0)) { spawn_daemon(); spawned = 1; }
-    if (waited >= wait_ms) return -1;
-    pause_ms(50);
+static void lost(void) {
+  if (sock >= 0) close(sock);
+  sock = -1; state = DOWN; next_try = now_ms() + retry_ms;
+  if (retry_ms < 1000) retry_ms *= 2;
+}
+
+// One step toward a daemon. A daemon that is stuck behind its lock would not be helped by
+// another one, so a start happens only when nothing listens at all, at growing intervals.
+static void try_daemon(void) {
+  long long now = now_ms();
+  int fd = try_connect();
+  if (fd >= 0 && write_all(fd, hello, hello_len) == 0) { sock = fd; state = HELLO; got = 0; hello_deadline = now + HELLO_REPLY_MS; return; }
+  if (fd >= 0) close(fd);
+  if (last_spawn < 0 || now - last_spawn >= spawn_gap) {
+    if (last_spawn >= 0 && spawn_gap < 60000) spawn_gap *= 2;
+    spawn_daemon(); last_spawn = now;
   }
+  lost();
+}
+
+// One byte of the hello's answer. {"ok":true} brings the connection up and sends what waited; a
+// refusal from the daemon is final and its text goes to stderr.
+static void hello_byte(void) {
+  ssize_t n = read(sock, reply + got, 1);
+  if (n < 0 && errno == EINTR) return;
+  if (n <= 0) { lost(); return; } // A daemon that closed mid-hello (stopping): try again.
+  if (reply[got++] != '\n' && got < sizeof reply - 1) return;
+  reply[got] = 0;
+  if (strncmp(reply, "{\"ok\":true}", 11) == 0) {
+    state = UP; retry_ms = 50; last_spawn = -1; spawn_gap = respawn_ms();
+    if (held.len) { track(held.data, held.len, 1); write_all(sock, held.data, held.len); }
+    daemon_back();
+    return;
+  }
+  if (strncmp(reply, "{\"error\":", 9) == 0) {
+    // The daemon's text is JSON from JSON.stringify; print it as plain text.
+    char *text = reply + 10, *end = strrchr(text, '"');
+    if (end) *end = 0;
+    json_unescape(text);
+    fprintf(stderr, "%s\n", text);
+    exit(1);
+  }
+  lost();
 }
 
 int main(int argc, char **argv) {
@@ -160,19 +174,29 @@ int main(int argc, char **argv) {
   if (socket_path[0] != '/' || strlen(socket_path) >= sizeof(((struct sockaddr_un *)0)->sun_path)) die("socket path must be absolute and short");
   signal(SIGPIPE, SIG_IGN);
   build_hello();
-  int sock = open_daemon(15000);
-  if (sock < 0) die("the shared daemon did not start");
+  local_setup();
+  spawn_gap = respawn_ms();
+  down_since = now_ms();
 
   buf_t in = {0}, out = {0};
   char chunk[65536];
-  time_t window = time(NULL); int reconnects = 0;
   for (;;) {
+    if (state == DOWN && now_ms() >= next_try) try_daemon();
+    if (state == HELLO && now_ms() >= hello_deadline) lost();
+    if (state != UP) local_pass();
+    int wait = -1;
+    if (state != UP) {
+      long long until = state == DOWN ? next_try - now_ms() : 100;
+      wait = until < 0 ? 0 : until > 100 ? 100 : (int)until;
+    }
     struct pollfd fds[2] = {{0, POLLIN, 0}, {sock, POLLIN, 0}};
-    if (poll(fds, 2, -1) < 0) { if (errno == EINTR) continue; die("poll failed"); }
+    int count = sock >= 0 ? 2 : 1;
+    if (poll(fds, count, wait) < 0) { if (errno == EINTR) continue; die("poll failed"); }
     if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
       ssize_t n = read(0, chunk, sizeof chunk);
       if (n < 0 && errno == EINTR) continue;
       if (n <= 0) {
+        if (state != UP) return 0; // The tab is gone; nothing waits for an answer.
         // The tab closed its side. Pass on a last partial line, then let the daemon finish.
         if (in.len) { buf_add(&in, "\n", 1); write_all(sock, in.data, in.len); }
         shutdown(sock, SHUT_WR);
@@ -188,13 +212,16 @@ int main(int argc, char **argv) {
       char *newline = last_newline(in.data, in.len);
       if (newline) {
         size_t whole = (size_t)(newline - in.data) + 1;
-        // Tracked before the write: a call that never reaches the daemon fails at the reconnect too.
-        track(in.data, whole, 1);
-        if (write_all(sock, in.data, whole) != 0) { /* the read side notices and reconnects */ }
+        if (state == UP) {
+          // Tracked before the write: a call that never reaches the daemon fails at the reconnect too.
+          track(in.data, whole, 1);
+          if (write_all(sock, in.data, whole) != 0) { /* the read side notices and reconnects */ }
+        } else hold(in.data, whole);
         memmove(in.data, in.data + whole, in.len - whole); in.len -= whole;
       }
     }
-    if (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+    if (count == 2 && (fds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+      if (state == HELLO) { hello_byte(); continue; }
       ssize_t n = read(sock, chunk, sizeof chunk);
       if (n < 0 && errno == EINTR) continue;
       if (n > 0) {
@@ -209,16 +236,14 @@ int main(int argc, char **argv) {
         }
         continue;
       }
-      // The daemon went away. At most five reconnects a minute: a daemon that keeps failing ends here.
-      close(sock);
-      if (time(NULL) - window > 60) { window = time(NULL); reconnects = 0; }
-      // A reply cut off mid-line would glue onto the next one; end it, then fail the unanswered calls.
+      // The daemon went away. A reply cut off mid-line would glue onto the next one; end it, then
+      // fail the unanswered calls and connect again, starting a daemon at once if none listens.
       if (!last_out_newline) { write_all(1, "\n", 1); last_out_newline = 1; }
       out.len = 0;
       fail_pending();
-      if (++reconnects > 5) die("the shared daemon keeps failing");
-      sock = open_daemon(15000);
-      if (sock < 0) die("the shared daemon did not restart");
+      retry_ms = 50; next_try = 0; down_since = now_ms();
+      if (sock >= 0) close(sock);
+      sock = -1; state = DOWN;
     }
   }
 }
