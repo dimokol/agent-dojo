@@ -80,11 +80,13 @@ test('folder check: the daemon checks without blocking, many tabs share one chec
 })
 
 // The mass tab restore itself, off in normal runs: AGENT_CHAT_STORM=1 npm test. Fifteen bridges
-// connect at once to a daemon that is already up, while worker threads keep every core busy. Each
-// must get its initialize answered; before the fix every one of them died at 20 s with "the shared
-// daemon did not start". AGENT_CHAT_STORM_HOGS sets the busy threads (default 64, on 12 cores).
+// connect at once while worker threads keep every core busy, to a daemon that is already up (warm)
+// or to none (cold: each bridge starts one and one wins the lock). Each must get its initialize
+// answered within 25 s, under a tab's 30 s start-up limit. Before the fix every bridge died at 20 s
+// with "the shared daemon did not start". AGENT_CHAT_STORM_HOGS sets the busy threads (default 64,
+// on 12 cores).
 const storm = { skip: !process.env.AGENT_CHAT_STORM && 'set AGENT_CHAT_STORM=1 to run the connect storm', timeout: 120_000 }
-test('storm: fifteen bridges reach a busy daemon on a loaded machine and every initialize is answered', storm, async t => {
+for (const warm of [true, false]) test(`storm: fifteen bridges reach a ${warm ? 'running' : 'cold'} daemon on a loaded machine and every initialize is answered`, storm, async t => {
   const { spawn, execFileSync } = await import('node:child_process')
   const { Worker } = await import('node:worker_threads')
   const here = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'))
@@ -113,10 +115,10 @@ test('storm: fifteen bridges reach a busy daemon on a loaded machine and every i
     child.on('exit', code => done(`exit ${code}`))
     child.stdin.write(init)
   })
-  assert.equal((await connect(folders[0])).verdict, 'ok')
+  if (warm) assert.equal((await connect(folders[0])).verdict, 'ok')
   for (let i = 0; i < Number(process.env.AGENT_CHAT_STORM_HOGS || 64); i++) hogs.push(new Worker('for (;;) {}', { eval: true }))
   const results = await Promise.all(Array.from({ length: 15 }, (_, i) => connect(folders[i % folders.length])))
   hogs.forEach(hog => hog.terminate())
   t.diagnostic(`slowest ${Math.max(...results.map(r => r.ms))} ms`)
-  assert.deepEqual(results.filter(r => r.verdict !== 'ok'), [])
+  assert.deepEqual(results.filter(r => r.verdict !== 'ok' || r.ms > 25_000), [])
 })

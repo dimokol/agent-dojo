@@ -8,17 +8,17 @@ import os from 'node:os'
 import net from 'node:net'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
-import { startDaemon } from './daemon.mjs'
-import { openDaemonConnection } from './server.mjs'
+import { startDaemon, daemonFolderPrivate } from './daemon.mjs'
+import { openDaemonConnection, STARTING } from './server.mjs'
 import { WIN } from './test-platform.mjs'
 
-function fixture(t, open) {
+function fixture(t, open, options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acd-open-'))
   if (!WIN) fs.chmodSync(root, 0o700)
   for (const name of ['state', 'chats', 'proj']) fs.mkdirSync(path.join(root, name), { mode: 0o700 })
   execFileSync('git', ['init', '-q'], { cwd: path.join(root, 'proj') })
   const socketPath = path.join(root, 'state', 'd', 'x.sock')
-  const daemon = startDaemon(socketPath, { idleMs: 60_000, exit: () => {}, open })
+  const daemon = startDaemon(socketPath, { idleMs: 60_000, exit: () => {}, open, ...options })
   const sockets = []
   // Windows can still hold a store file open for a moment; the suite's temp folder goes at the end.
   t.after(() => { sockets.forEach(socket => socket.destroy()); daemon.stop('test done'); try { fs.rmSync(root, { recursive: true, force: true }) } catch {} })
@@ -36,7 +36,7 @@ function fixture(t, open) {
     const send = message => socket.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n')
     return { next, send }
   }
-  return { connect }
+  return { connect, socketPath, daemon }
 }
 const initialize = { id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } }
 
@@ -54,19 +54,82 @@ test('daemon: the hello is answered while the connection is still opening, and c
   assert.match(reply.result.instructions, /^Project proj\./)
 })
 
-test('daemon: a connection that fails to open after the hello answers every call with the start-up refusal', async t => {
-  const fx = fixture(t, async () => { throw new Error('Project scope unavailable') })
+test('daemon: while the connection opens, the tool list is answered at once and initialize after its wait, without the project', async t => {
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const fx = fixture(t, async options => { await gate; return openDaemonConnection(options) }, { initializeWaitMs: 100 })
   const tab = await fx.connect()
   assert.deepEqual(await tab.next(), { ok: true })
+  tab.send({ id: 1, method: 'tools/list' })
+  assert.ok((await tab.next()).result.tools.length > 5)
   tab.send(initialize)
-  const reply = await tab.next()
-  assert.equal(reply.id, 1)
-  assert.match(reply.error.message, /^Agent-chat failed to start/)
-  tab.send({ method: 'notifications/initialized' })
-  tab.send({ id: 2, method: 'tools/list' })
-  const second = await tab.next()
-  assert.equal(second.id, 2)
-  assert.match(second.error.message, /^Agent-chat failed to start/)
+  const init = await tab.next()
+  assert.equal(init.id, 1)
+  assert.deepEqual(init.result.capabilities, { tools: { listChanged: true } })
+  assert.doesNotMatch(init.result.instructions, /^Project/)
+  assert.match(init.result.instructions, /^Join a room/)
+  tab.send({ id: 2, method: 'tools/call', params: { name: 'list_rooms', arguments: {} } })
+  release()
+  // Answered once open; initialize is not answered a second time.
+  assert.deepEqual(await tab.next(), { jsonrpc: '2.0', id: 2, result: { content: [{ type: 'text', text: '[]' }] } })
+})
+
+test('daemon: a failed open answers the call that waited, and a later call opens again and works', async t => {
+  let tries = 0
+  const fx = fixture(t, async options => { if (++tries === 1) throw new Error('Project scope unavailable'); return openDaemonConnection(options) }, { reopenMs: 50 })
+  const tab = await fx.connect()
+  assert.deepEqual(await tab.next(), { ok: true })
+  tab.send({ id: 1, method: 'tools/call', params: { name: 'list_rooms', arguments: {} } })
+  assert.deepEqual((await tab.next()).result, { isError: true, content: [{ type: 'text', text: STARTING }] })
+  tab.send(initialize)
+  assert.match((await tab.next()).result.instructions, /^Join a room/)
+  await new Promise(resolve => setTimeout(resolve, 80))
+  // This call starts the second open and still gets the reason; the one after it is served.
+  tab.send({ id: 2, method: 'tools/call', params: { name: 'list_rooms', arguments: {} } })
+  assert.equal((await tab.next()).result.isError, true)
+  tab.send({ id: 3, method: 'tools/call', params: { name: 'list_rooms', arguments: {} } })
+  assert.deepEqual(await tab.next(), { jsonrpc: '2.0', id: 3, result: { content: [{ type: 'text', text: '[]' }] } })
+  assert.equal(tries, 2)
+})
+
+test('daemon: calls inside the wait after a failed open do not open again', async t => {
+  let tries = 0
+  const fx = fixture(t, async () => { tries++; throw new Error('Project scope unavailable') }, { reopenMs: 60_000 })
+  const tab = await fx.connect()
+  assert.deepEqual(await tab.next(), { ok: true })
+  for (let id = 1; id <= 5; id++) {
+    tab.send({ id, method: 'tools/call', params: { name: 'list_rooms', arguments: {} } })
+    assert.equal((await tab.next()).result.isError, true)
+  }
+  assert.equal(tries, 1)
+})
+
+test('daemon: a second daemon on a held lock stops before its folder check', async t => {
+  const fx = fixture(t, undefined)
+  await fx.connect()
+  let checked = false
+  assert.equal(startDaemon(fx.socketPath, { exit: () => {}, folderPrivate: async () => { checked = true; return true } }), null)
+  assert.equal(checked, false)
+})
+
+test('daemon: nothing listens while the folder is not private, and a loose answer is asked again for a while', async t => {
+  const answers = [false, false, true]
+  let asked = 0
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'acd-folder-'))
+  if (!WIN) fs.chmodSync(dir, 0o700)
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  assert.equal(await daemonFolderPrivate(dir, { check: async () => answers[asked++], pause: async () => {} }), true)
+  assert.equal(asked, 3)
+  assert.equal(await daemonFolderPrivate(dir, { check: async () => false, waitMs: 0, pause: async () => {} }), false)
+  let stopped = false
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acd-loose-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const socketPath = path.join(root, 'd', 'x.sock')
+  const daemon = startDaemon(socketPath, { exit: () => { stopped = true }, folderPrivate: async () => false })
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(stopped, true)
+  assert.equal(daemon.server.listening, false)
+  assert.equal(fs.existsSync(socketPath), false)
 })
 
 test('daemon: a legacy override is still refused before the hello is answered, so the bridge prints why', async t => {
