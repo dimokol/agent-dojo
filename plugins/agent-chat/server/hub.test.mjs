@@ -163,6 +163,39 @@ test('the hub refuses a name another device holds in a shared room, and the join
   await assert.rejects(pc.service.call('create_room', { room: 'bridge', title: 'Again', shared: true }), /already exists/)
 })
 
+test('a revoked device lets go of its names: the device paired again takes them, its mail goes through, and the other device drops its rows', { timeout: 30_000 }, async t => {
+  const w = await world(t)
+  const { mac, pc } = w.devices
+  await mac.service.call('create_room', { room: 'bridge', title: 'Bridge', shared: true })
+  await until(() => pc.store.sharedRoom('bridge'), 'the room on the pc')
+  await join(mac, 'Reach')
+  await join(pc, 'PCDesk')
+  const old = loadDevice(pc.stateRoot), macId = loadDevice(mac.stateRoot).id
+  const { project } = (await deviceRequest(old, 'GET', '/v1/drain?cursor=0&wait=0')).events.find(e => e.type === 'room')
+  await deviceRequest(old, 'POST', '/v1/members', { project, room: 'bridge', alias: 'PCClosed', joined: false })
+  await until(() => ['PCDesk', 'PCClosed'].every(alias => mac.store.remoteMembers('bridge').some(r => r.alias === alias && r.device === old.id)), 'both pc names on the mac')
+
+  const cli = (...args) => execFileSync(process.execPath, [path.join(import.meta.dirname, 'hub.mjs'), ...args, '--dir', w.hubDir], { encoding: 'utf8' })
+  cli('revoke', old.id)
+  const again = path.join(w.base, 'pc-again')
+  fs.mkdirSync(again, { mode: 0o700 })
+  await pair(again, createInvite(w.hubDir, { address: `127.0.0.1:${w.hub.port}` }), { name: 'pc' })
+  const fresh = loadDevice(again)
+  // Its mail under a name the revoked device held joined isn't refused.
+  await until(async () => (await deviceRequest(fresh, 'GET', '/v1/names')).names[macId]?.names.some(r => r.alias === 'Reach'), 'the mac lists Reach')
+  await deviceRequest(fresh, 'POST', '/v1/names', { names: [{ alias: 'PCDesk', project: 'desk', joined: true }] })
+  const mail = { id: 'after-revoke-1', from: 'PCDesk', to: 'Reach', to_device: macId, from_project: 'desk', ts: new Date().toISOString(), body: { plain: 'back' } }
+  const sent = await deviceRequest(fresh, 'POST', '/v1/direct', { messages: [mail] })
+  assert.ok(sent.results[mail.id].stored, JSON.stringify(sent.results[mail.id]))
+  // It takes both names, the joined one and the closed one, in the shared room.
+  await deviceRequest(fresh, 'POST', '/v1/projects', { project })
+  for (const alias of ['PCDesk', 'PCClosed']) assert.equal((await deviceRequest(fresh, 'POST', '/v1/members', { project, room: 'bridge', alias, joined: true })).event.device, fresh.id)
+  // A name a device that isn't revoked holds is still refused.
+  await assert.rejects(deviceRequest(fresh, 'POST', '/v1/members', { project, room: 'bridge', alias: 'Reach', joined: true }), /alias held by another device/)
+  await until(() => !mac.store.remoteMembers('bridge').some(r => r.device === old.id), 'the mac drops the revoked device rows')
+  assert.deepEqual(mac.store.remoteMembers('bridge').map(r => [r.alias, r.device]).sort(), [['PCClosed', fresh.id], ['PCDesk', fresh.id]])
+})
+
 test('posts wait in the outbox while the hub is down and arrive once after it returns, across engine restarts', { timeout: 40_000 }, async t => {
   const w = await world(t)
   const { mac, pc } = w.devices

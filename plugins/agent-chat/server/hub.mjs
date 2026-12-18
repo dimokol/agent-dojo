@@ -133,12 +133,13 @@ export function createHub({ dir = defaultHubDir(), now = Date.now, log = () => {
   ensureDirectory(dir)
   const keys = hubKey(dir)
   const files = { devices: path.join(dir, 'devices.json'), events: path.join(dir, 'events.jsonl'), cursors: path.join(dir, 'cursors.json'), audit: path.join(dir, 'audit.log'), names: path.join(dir, 'names.json') }
-  let devices = {}, devicesMtime = -1
+  let devices = {}, devicesMtime = -1, started = false
   const loadDevices = () => {
     let mtime = 0
     try { mtime = fs.statSync(files.devices).mtimeMs } catch {}
     if (mtime === devicesMtime) return
     devices = readJson(files.devices, {}); devicesMtime = mtime
+    if (started) releaseRevoked()
   }
   const saveDevices = () => { atomicJson(files.devices, devices); try { devicesMtime = fs.statSync(files.devices).mtimeMs } catch {} }
   loadDevices()
@@ -174,6 +175,18 @@ export function createHub({ dir = defaultHubDir(), now = Date.now, log = () => {
     for (const waiter of [...waiters]) waiter.check()
     return full
   }
+  // `hub.mjs revoke` only marks the device in devices.json. The hub notices on its next read (or at
+  // start) and releases that device's names in shared rooms on the log, so the same machine paired
+  // again can take them, and every device drops the revoked one's rows.
+  const releaseRevoked = () => {
+    for (const entry of rooms.values()) for (const held of [...entry.members.values()]) {
+      if (!devices[held.device]?.revoked) continue
+      audit(`release ${held.alias} in ${entry.room}: ${held.device} revoked`)
+      record({ type: 'member', project: entry.project, room: entry.room, alias: held.alias, device: held.device, released: true, joined: false })
+    }
+  }
+  started = true
+  releaseRevoked()
   const blocked = (device, project) => blockedBy(devices[device]?.blocked, project)
   const follows = (device, project) => devices[device]?.projects?.includes(project) && !blocked(device, project)
   // A project whose origin isn't known might be a blocked one, so a device with blocks is kept from it.
