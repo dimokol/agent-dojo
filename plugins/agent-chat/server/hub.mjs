@@ -27,7 +27,7 @@ import path from 'node:path'
 import http from 'node:http'
 import crypto from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import { PROTOCOL, PROTOCOL_HEADER, DEFAULT_PORT, INVITE_TTL_MS, MAX_BODY, newKeyPair, publicKeyFrom, privateKeyFrom, requestBytes, responseBytes,
+import { PROTOCOL, ACCEPTED_PROTOCOLS, PROTOCOL_HEADER, DEFAULT_PORT, INVITE_TTL_MS, MAX_BODY, newKeyPair, publicKeyFrom, privateKeyFrom, requestBytes, responseBytes,
   signHeaders, verifySignature, timeOk, nonceOk, encodeInvite, secretsMatch, sha256, b64u, validProject } from './hub-protocol.mjs'
 import { ensureDirectory, readJson, atomicJson, append, identifier } from './store-files.mjs'
 import { isBroadcast } from './message-policy.mjs'
@@ -358,7 +358,7 @@ export function createHub({ dir = defaultHubDir(), now = Date.now, log = () => {
       try {
       try { url = new URL(request.url, 'http://hub'); route = `${request.method} ${url.pathname}` } catch { return send(400, { error: 'bad request target' }) }
       if (tooBig) return send(413, { error: 'request too large' })
-      if (request.headers[PROTOCOL_HEADER] !== PROTOCOL) return send(426, { error: `protocol mismatch: the hub speaks ${PROTOCOL}, this device ${request.headers[PROTOCOL_HEADER] ?? 'none'}; update this device's agent-chat` })
+      if (!ACCEPTED_PROTOCOLS.includes(request.headers[PROTOCOL_HEADER])) return send(426, { error: `protocol mismatch: the hub speaks ${PROTOCOL}, this device ${request.headers[PROTOCOL_HEADER] ?? 'none'}; update this device's agent-chat` })
       let body = null
       if (raw) try { body = JSON.parse(raw) } catch { return send(400, { error: 'invalid JSON' }) }
       if (route === 'POST /v1/pair') return send(...routes[route](null, body))

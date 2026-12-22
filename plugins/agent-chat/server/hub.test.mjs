@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import http from 'node:http'
 import { execFileSync } from 'node:child_process'
-import { normalizeOrigin, cleanRemoteText, encodeInvite, decodeInvite, PROTOCOL, PROTOCOL_HEADER, newKeyPair, privateKeyFrom, signHeaders, requestBytes } from './hub-protocol.mjs'
+import { acceptedProtocols, ACCEPTED_PROTOCOLS, normalizeOrigin, cleanRemoteText, encodeInvite, decodeInvite, PROTOCOL, PROTOCOL_HEADER, newKeyPair, privateKeyFrom, signHeaders, requestBytes } from './hub-protocol.mjs'
 import { serveHub, createInvite } from './hub.mjs'
 import { pair, loadDevice, deviceRequest } from './device.mjs'
 import { createSync } from './sync.mjs'
@@ -119,6 +119,32 @@ test('pairing is single use; unknown devices, bad signatures, replays and other 
   const audit = fs.readFileSync(path.join(hubDir, 'audit.log'), 'utf8')
   assert.match(audit, /unknown\(d-000000000000\)/)
   assert.doesNotMatch(audit, /acinv1\./, 'no invite secrets in the audit log')
+})
+
+test('acceptedProtocols: the hub speaks its own protocol and the one before it', () => {
+  assert.deepEqual(acceptedProtocols('2'), ['2', '1'])
+  assert.deepEqual(acceptedProtocols('1'), ['1'], 'protocol 0 does not exist')
+  assert.ok(!acceptedProtocols('2').includes('3') && !acceptedProtocols('2').includes('0'))
+  assert.deepEqual(ACCEPTED_PROTOCOLS, acceptedProtocols(PROTOCOL))
+})
+
+test('hub answers a request with its protocol header and 426 to a newer one', async t => {
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agent-chat-hub-')))
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }))
+  const hubDir = path.join(base, 'hub')
+  const { running, port } = await startHub(hubDir)
+  t.after(() => running.close())
+  const a = path.join(base, 'a')
+  fs.mkdirSync(a, { mode: 0o700 })
+  await pair(a, createInvite(hubDir, { address: `127.0.0.1:${port}` }), { name: 'a' })
+  const device = loadDevice(a)
+  const status = headers => new Promise((resolve, reject) => {
+    const request = http.request({ host: '127.0.0.1', port, path: '/v1/drain?cursor=0&wait=0', method: 'GET', headers }, response => { response.resume(); response.on('end', () => resolve(response.statusCode)) })
+    request.on('error', reject); request.end()
+  })
+  const signed = protocol => ({ [PROTOCOL_HEADER]: protocol, ...signHeaders(device.privateKey, device.id, ({ time, nonce }) => requestBytes({ method: 'GET', path: '/v1/drain?cursor=0&wait=0', time, nonce, body: '' })) })
+  for (const accepted of ACCEPTED_PROTOCOLS) assert.equal(await status(signed(accepted)), 200, `protocol ${accepted}`)
+  assert.equal(await status(signed(String(Number(PROTOCOL) + 1))), 426, 'newer protocol')
 })
 
 test('a shared room made on one device reaches the other, mail crosses both ways and wakes the idle side', { timeout: 30_000 }, async t => {

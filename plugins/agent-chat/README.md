@@ -271,7 +271,8 @@ How it works:
 - A name is held per shared room across devices: joining under a name a session on another
   device holds is refused. Joining a shared room while the hub is unreachable is refused too.
 - Every request is signed with the device's Ed25519 key and every answer with the hub's key.
-  The hub refuses unknown devices, stale or replayed requests and other protocol versions.
+  The hub refuses unknown devices, stale or replayed requests, and any protocol version other
+  than its own and the one before it (so devices can update one at a time).
   `node server/hub.mjs revoke <device>` removes a device.
 - `node server/hub.mjs block <device> <prefix>...` keeps a device out of every project under a
   prefix, an owner (`github.com/<owner>`) or one repo: it can't follow, make, join or post to
