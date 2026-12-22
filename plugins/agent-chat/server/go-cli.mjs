@@ -7,18 +7,21 @@
 //   node go-cli.mjs enroll              a one-time code to add a phone on the page, 10 minutes
 //   node go-cli.mjs keys | trust <code> | untrust <id>       the passkeys this machine trusts; after the
 //                                      first, a new one waits for a trusted phone to confirm it
+//   node go-cli.mjs ask --title <t> --detail <d> --timeout-ms <n>   a job with no session (the release
+//                                      installer) asks for a go on the phone and waits; prints one JSON
+//                                      line {"result","grantId"}, exit 0 approved, 1 denied, 2 timeout
 import './runtime.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
+import { fileURLToPath } from 'node:url'
 import { defaultStateRoot } from './device.mjs'
 import { defaultChatRoot } from './store.mjs'
 import { parseGo, SCOPES } from './grants.mjs'
 import { grantsFor, knownName, publishTyped, applyTyped, sessionsNamed } from './grants-local.mjs'
 import { ensureDirectory, readJson, atomicJson } from './store-files.mjs'
 
-const stateRoot = defaultStateRoot(), chatRoot = process.env.AGENT_CHAT_ROOT || defaultChatRoot()
-const grants = grantsFor({ stateRoot, chatRoot })
+let stateRoot, chatRoot, grants
 const stdin = () => { try { return JSON.parse(fs.readFileSync(0, 'utf8')) } catch { return null } }
 const dir = () => { ensureDirectory(stateRoot); ensureDirectory(grants.dir); return grants.dir }
 
@@ -57,9 +60,52 @@ function check(args) {
   return grants.check({ session: input.session_id, tool_use_id: input.tool_use_id, cwd: input.cwd, command, classes, standing })
 }
 
-const [command, ...args] = process.argv.slice(2)
-try {
+// A request from a job with no session, the same kind a session's ask_go raises: shown on the approval
+// page and confirmed with the phone's passkey. It lists no command, so its go lets no guard run one.
+// Only grant_status's verified: true counts, and the go is spent at once. The page has no deny, so
+// anything but a go before timeoutMs is 'timeout', and the request is withdrawn so it can't be
+// approved later.
+export const ASK_NAME = 'install'
+export async function askGo({ title, detail, timeoutMs, grants, pollMs = 2000 }) {
+  if (typeof title !== 'string' || !title.trim()) throw new Error('ask needs --title')
+  if (typeof detail !== 'string' || !detail.trim()) throw new Error('ask needs --detail')
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) throw new Error('ask needs --timeout-ms, a whole number of milliseconds')
+  const session = `install-job:${crypto.randomUUID()}`, deadline = Date.now() + timeoutMs
+  const { id } = grants.ask({ name: ASK_NAME, project: 'agent-chat', session, action: `${title}\n${detail}`, commands: [] })
+  const done = result => ({ result, grantId: id })
+  try {
+    for (;;) {
+      const { status, verified } = grants.status(id, session)
+      if (verified === true && grants.status(id, session, { use: true }).verified === true) return done('approved')
+      if (status !== 'waiting' && status !== 'granted') return done('timeout')
+      if (Date.now() >= deadline) break
+      await new Promise(resolve => setTimeout(resolve, Math.min(pollMs, Math.max(1, deadline - Date.now()))))
+    }
+  } catch (error) { try { grants.withdraw(id, session) } catch {} throw error }
+  grants.withdraw(id, session)
+  return done('timeout')
+}
+function flags(args) {
+  const out = {}
+  for (let i = 0; i < args.length; i += 2) {
+    if (!['--title', '--detail', '--timeout-ms'].includes(args[i]) || args[i + 1] === undefined) throw new Error('usage: ask --title <t> --detail <d> --timeout-ms <n>')
+    out[args[i].slice(2)] = args[i + 1]
+  }
+  return out
+}
+async function ask(args) {
+  const f = flags(args), timeoutMs = /^\d+$/.test(f['timeout-ms'] ?? '') ? Number(f['timeout-ms']) : NaN
+  const answer = await askGo({ title: f.title, detail: f.detail, timeoutMs, grants })
+  process.stdout.write(`${JSON.stringify(answer)}\n`)
+  process.exitCode = { approved: 0, denied: 1, timeout: 2 }[answer.result]
+}
+
+const main = (() => { try { return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url)) } catch { return false } })()
+const [command, ...args] = main ? process.argv.slice(2) : []
+if (main) try {
+  stateRoot = defaultStateRoot(); chatRoot = process.env.AGENT_CHAT_ROOT || defaultChatRoot(); grants = grantsFor({ stateRoot, chatRoot })
   if (command === 'prompt') prompt()
+  else if (command === 'ask') await ask(args)
   else if (command === 'check') process.exitCode = check(args) ? 0 : 1
   else if (command === 'page') {
     const url = new URL(args[0])
@@ -77,5 +123,5 @@ try {
     try { key = JSON.parse(Buffer.from(String(args[0]).replace(/^ackey1\./, ''), 'base64url').toString('utf8')) } catch { throw new Error('that is not a key code; copy it from "keys" on the other machine') }
     process.stdout.write(grants.proposeKey(key) ? 'Not trusted yet: confirm it on the approval page of a phone this machine trusts.\n' : `trusted: ${key.name} for ${key.origin}\n`)
   } else if (command === 'untrust') { if (!grants.removeKey(args[0])) throw new Error('no such key'); process.stdout.write('removed here, with every go it gave; run this on the other machine too\n') }
-  else throw new Error('usage: go-cli.mjs prompt | check [class...] | page <address> <login> | enroll | keys | trust <code> | untrust <id>')
+  else throw new Error('usage: go-cli.mjs prompt | check [class...] | ask --title <t> --detail <d> --timeout-ms <n> | page <address> <login> | enroll | keys | trust <code> | untrust <id>')
 } catch (error) { process.stderr.write(`${error.message}\n`); process.exitCode = 1 }

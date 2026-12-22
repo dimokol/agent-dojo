@@ -96,3 +96,67 @@ test('a second passkey is not trusted from the command line alone', async t => {
   assert.match(w.cli(['trust', code(two)]).stdout, /Not trusted yet/); assert.equal(w.grants.keys().length, 1)
   w.cli(['untrust', one.id]); w.cli(['trust', code(two)]); assert.equal(w.grants.keys().length, 0)
 })
+
+// ask: a job with no session asks for a go on the phone and waits (LIVE-INSTALL-DESIGN.md decisions 5 and 14).
+const { askGo } = await import('./go-cli.mjs')
+function fakeGrants(statuses) {
+  const calls = { asks: [], status: [], withdrawn: [] }
+  return { calls,
+    ask(ask) { calls.asks.push(ask); return { ...ask, id: 'g-aaaaaaaa' } },
+    status(id, session, { use = false } = {}) { calls.status.push({ id, session, use }); const status = statuses.length > 1 ? statuses.shift() : statuses[0]; return { id, status, verified: status === 'granted' } },
+    withdraw(id, session) { calls.withdrawn.push({ id, session }); return { id, status: 'withdrawn' } } }
+}
+test('ask: approved only once grant_status says verified, and the go is spent', async () => {
+  const grants = fakeGrants(['waiting', 'waiting', 'granted'])
+  assert.deepEqual(await askGo({ title: 'Install agent-chat 2.2.0', detail: 'Force-park 2 busy tabs, or abort?', timeoutMs: 5000, pollMs: 1, grants }), { result: 'approved', grantId: 'g-aaaaaaaa' })
+  const [ask] = grants.calls.asks
+  assert.deepEqual(ask.commands, []); assert.equal(ask.cwd, undefined)
+  assert.match(ask.action, /Install agent-chat 2\.2\.0/); assert.match(ask.action, /Force-park 2 busy tabs/)
+  assert.equal(ask.name, 'install'); assert.match(ask.session, /^install-job:/)
+  assert.equal(grants.calls.status.at(-1).use, true); assert.equal(grants.calls.withdrawn.length, 0)
+})
+test('ask: no answer in time is a timeout, and the request is withdrawn', async () => {
+  const grants = fakeGrants(['waiting'])
+  assert.deepEqual(await askGo({ title: 'T', detail: 'D', timeoutMs: 30, pollMs: 2, grants }), { result: 'timeout', grantId: 'g-aaaaaaaa' })
+  assert.deepEqual(grants.calls.withdrawn, [{ id: 'g-aaaaaaaa', session: grants.calls.asks[0].session }])
+})
+test('ask: a request that ended without a go is not approved (the phone has no deny)', async () => {
+  for (const ended of ['withdrawn', 'stopped', 'expired']) {
+    const grants = fakeGrants(['waiting', ended])
+    assert.equal((await askGo({ title: 'T', detail: 'D', timeoutMs: 5000, pollMs: 1, grants })).result, 'timeout', ended)
+  }
+})
+test('ask: a go the spend no longer verifies keeps waiting, then times out', async () => {
+  let n = 0
+  const grants = fakeGrants(['waiting']); grants.status = (id, session, { use = false } = {}) => (n++, { id, status: use ? 'stopped' : 'granted', verified: !use })
+  assert.equal((await askGo({ title: 'T', detail: 'D', timeoutMs: 30, pollMs: 2, grants })).result, 'timeout')
+})
+test('ask with real grants: shows on the page, a phone signature approves it, and it lets no command run', async t => {
+  const w = await world(t), phone = testPhone(); w.grants.addKey({ id: phone.id, key: phone.key, host: phone.host, origin: phone.origin, name: 'P' })
+  const waiting = askGo({ title: 'Install agent-chat 2.2.0', detail: '20 min passed, 2 tabs are busy: force or abort?', timeoutMs: 5000, pollMs: 5, grants: w.grants })
+  let open; while (!(open = w.grants.list()[0])) await new Promise(r => setTimeout(r, 5))
+  assert.deepEqual([open.kind, open.name, open.status, open.commands], ['once', 'install', 'waiting', []])
+  const payload = w.grants.payload([{ id: open.id, hash: askHash(open) }]); w.grants.approve({ payload, assertion: phone.sign(payload) })
+  assert.deepEqual(await waiting, { result: 'approved', grantId: open.id })
+  assert.equal(w.grants.status(open.id, open.session).status, 'used')
+  assert.equal(w.grants.check({ session: open.session, tool_use_id: 'u', cwd: w.projectRoot, command: 'rm -rf /', classes: [] }), false)
+})
+test('ask with real grants: a forged confirmation approves nothing, and the timeout closes the request', async t => {
+  const w = await world(t), phone = testPhone(), stranger = testPhone(); w.grants.addKey({ id: phone.id, key: phone.key, host: phone.host, origin: phone.origin, name: 'P' })
+  const waiting = askGo({ title: 'T', detail: 'D', timeoutMs: 200, pollMs: 5, grants: w.grants })
+  let open; while (!(open = w.grants.list()[0])) await new Promise(r => setTimeout(r, 5))
+  const payload = w.grants.payload([{ id: open.id, hash: askHash(open) }])
+  assert.throws(() => w.grants.approve({ payload, assertion: { ...stranger.sign(payload), id: phone.id } }), /signature/)
+  assert.equal((await waiting).result, 'timeout')
+  assert.equal(w.grants.status(open.id, open.session).status, 'withdrawn'); assert.equal(w.grants.list().length, 0)
+  assert.throws(() => w.grants.approve({ payload, assertion: phone.sign(payload) }), /no longer open/)
+})
+test('ask from the command line: one JSON line, exit 2 on timeout, bad input exits 1', async t => {
+  const w = await world(t)
+  const r = w.cli(['ask', '--title', 'Install agent-chat', '--detail', 'force or abort?', '--timeout-ms', '300'])
+  assert.equal(r.status, 2, r.stderr)
+  const out = JSON.parse(r.stdout); assert.equal(out.result, 'timeout'); assert.match(out.grantId, /^g-[a-z2-7]{8}$/)
+  assert.equal(r.stdout.trim().split('\n').length, 1); assert.equal(w.grants.list().length, 0)
+  assert.equal(w.cli(['ask', '--title', 'x', '--timeout-ms', 'soon']).status, 1)
+  assert.equal(w.cli(['ask', '--detail', 'x', '--timeout-ms', '10']).status, 1)
+})
