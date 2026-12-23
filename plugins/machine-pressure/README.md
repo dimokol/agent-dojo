@@ -30,7 +30,7 @@ It copies `client.sh`, `server.mjs` and `pressure.sh` to `~/.claude-shared/tools
 
     { "statusLine": { "type": "command", "command": "sh ~/.claude/scripts/shared-statusline/client.sh", "padding": 0, "refreshInterval": 10 } }
 
-`--settings <config dir>` writes it instead, once per profile (`--settings ~/.claude-dimo --settings ~/.claude-2`), keeping a `.bak`. On Windows the printed path is `C:/Users/...` (through `cygpath -m`).
+`--settings <config dir>` writes it instead, once per profile (`--settings ~/.claude-work --settings ~/.claude-2`), keeping a `.bak`. On Windows the printed path is `C:/Users/...` (through `cygpath -m`).
 
 Rerun it after a plugin update; the server restarts within a minute when its file changes. The first render after a restart may print `statusline starting...` while the server comes up. If two starts in a row fail, the line says `shared-statusline: server failed, see <log>` (`~/.cache/shared-statusline/server.log`, 1 MB plus one older copy). It exits after 30 minutes without a request.
 
@@ -64,7 +64,7 @@ Each line is a list of segments: a name, or `{ "type", "color", "fallback" }`. C
 | `dir` | Folder name |
 | `cost` | Session cost in USD |
 | `pressure` | CPU, RAM, swap, load, free disk and the pressure level, colored like the gate sees them. `"icon": "◆"` shows the level as that symbol in its color instead of `pressure RED` (the word stays under `NO_COLOR`). With 2+ local drives, free disk is the drive of the session's folder, named: `disk D: 167G` on Windows, `disk T7 400G` on macOS (volume name, 12 characters at most). Internal and external drives count, network shares, disk images, CDs and DVDs don't. The drive list is read once per session, so a session opened on a USB drive picks it up |
-| `account` | The tab's Claude profile, from its config dir: `dimo` for `~/.claude-dimo`, `default` for `~/.claude`. Add `"defaultFile": "~/.claude-active-profile"` (a file naming the profile new shells use) and a tab on another profile shows its name, e.g. `3`, in `warnColor` (yellow). Apps started before the default changed, such as VS Code, keep opening tabs on the old profile |
+| `account` | The tab's Claude profile, from its config dir: `work` for `~/.claude-work`, `default` for `~/.claude`. Each profile gets its own color without any setup, by its place among the profile folders (`~/.claude`, then `~/.claude-*` in order; 8 colors, then they repeat). A `"color"` sets one color for all of them. Add `"defaultFile": "~/.claude-active-profile"` (a file naming the profile new shells use) and a tab on another profile shows its name, e.g. `3`, in `warnColor` (yellow). Apps started before the default changed, such as VS Code, keep opening tabs on the old profile |
 | `text` | `{ "type": "text", "text": "..." }` |
 
 `"loadLog": true` (or `SHARED_STATUSLINE_LOAD_LOG=1`) appends one machine sample per 10 s, load, swap, free memory, the top 5 processes and `groups=` (count, CPU and memory summed per kind: claude, codex, vitest, tsc, next, browsers, ...), to `~/Library/Logs/machine-load.log` (macOS), `$XDG_STATE_HOME/shared-statusline/` (Linux) or `%LOCALAPPDATA%\shared-statusline\` (Windows). It's capped at 5 MB plus one older file. Off by default.

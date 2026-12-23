@@ -14,7 +14,7 @@
 // Config: $SHARED_STATUSLINE_CONFIG, else ~/.config/shared-statusline/config.json. Reread on change.
 // Without one, a short default layout is used. examples/ has full ones.
 //
-// Per tab: the server serves tabs of several Claude config dirs (~/.claude-dimo, ~/.claude-2), so
+// Per tab: the server serves tabs of several Claude config dirs (~/.claude-work, ~/.claude-2), so
 // what differs per tab comes with each request, not from the server's own env: X-Config-Dir, and
 // X-Env with the tab's AGENT_CHAT_ROOT, AGENT_CHAT_STATE_ROOT and pressure thresholds
 // (CLAUDE_PLUGIN_OPTION_* / MACHINE_PRESSURE_*). NO_COLOR, the config file and the load log are
@@ -523,10 +523,30 @@ async function segment(type, input, ctx) {
     default: return null
   }
 }
-// The tab's Claude profile, named after its config dir: ~/.claude-dimo is "dimo", ~/.claude is "default".
+// The tab's Claude profile, named after its config dir: ~/.claude-work is "work", ~/.claude is "default".
 // With "defaultFile" (a file holding the profile new shells should use, e.g. ~/.claude-active-profile)
 // a tab on another profile shows its name in warnColor, because an app started before the default changed (VS Code)
 // keeps opening tabs on the old one.
+// Without "color", each profile gets its own: its place among the profile folders next to this one
+// (~/.claude, then ~/.claude-* in order, numbers by value) picks from ACCOUNT_COLORS. Neighbours differ most,
+// and yellow and red are left out because they mean "off the default" and "pressure".
+const ACCOUNT_COLORS = [81, 213, 114, 141, 43, 205, 75, 156]
+const profileDirs = new Map() // parent folder -> { at, names }
+export function accountColor(configDir = '') {
+  const dir = configDir || path.join(HOME, '.claude'), parent = path.dirname(dir)
+  let hit = profileDirs.get(parent)
+  if (!hit || Date.now() - hit.at > 60000) {
+    let names = []
+    try {
+      names = fs.readdirSync(parent).filter(n => /^\.claude(-.+)?$/.test(n) &&
+        ['settings.json', '.claude.json'].some(f => fs.existsSync(path.join(parent, n, f))))
+    } catch {}
+    hit = { at: Date.now(), names }
+    profileDirs.set(parent, hit)
+  }
+  const names = [...new Set([...hit.names, path.basename(dir)])].sort((a, b) => a.localeCompare(b, 'en', { numeric: true }))
+  return ACCOUNT_COLORS[names.indexOf(path.basename(dir)) % ACCOUNT_COLORS.length]
+}
 export function accountText(spec, configDir = '') {
   const base = path.basename(String(configDir).replace(/\\/g, '/'))
   const name = !configDir || base === '.claude' ? 'default' : base.replace(/^\.claude-/, '')
@@ -553,7 +573,7 @@ export async function render(input, configDir = '', env = requestEnv('', configD
         continue
       }
       if (spec.type === 'text') { if (spec.text) parts.push(paint(spec.color ?? null, spec.text)); continue }
-      if (spec.type === 'account') { const a = accountText(spec, configDir); parts.push(paint(a.warn ? spec.warnColor ?? 'yellow' : spec.color ?? 'white', a.text)); continue }
+      if (spec.type === 'account') { const a = accountText(spec, configDir); parts.push(paint(a.warn ? spec.warnColor ?? 'yellow' : spec.color ?? accountColor(configDir), a.text)); continue }
       const text = (await segment(spec.type, input, ctx)) || spec.fallback
       if (text) parts.push(paint(spec.color ?? cfg.colors?.[spec.type] ?? DEFAULT_COLORS[spec.type] ?? null, text))
     }

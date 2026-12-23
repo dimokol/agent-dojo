@@ -8,7 +8,7 @@
 # Default folder: ~/.claude-shared/tools/shared-statusline when ~/.claude-shared exists (one copy
 # for several Claude config dirs), else ~/.claude/scripts/shared-statusline.
 # --settings writes the same statusLine into <dir>/settings.json (a .bak copy first), once per
-# profile: --settings ~/.claude-dimo --settings ~/.claude-2. Needs node. Without it, the setting is
+# profile: --settings ~/.claude-work --settings ~/.claude-2. Needs node. Without it, the setting is
 # only printed.
 #
 # Rerun it after a plugin update. The running server notices its file changed and restarts
