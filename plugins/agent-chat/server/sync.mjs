@@ -179,7 +179,8 @@ export function createSync({ stateRoot, chatRoot, now = Date.now, retryMs = 30_0
   const pushMembers = async () => {
     for (const [project, { store }] of projects) {
       for (const shared of store.sharedRooms()) {
-        const rows = store.memberships().filter(row => row.room === shared.room && (row.joined || row.left_reason))
+        const current = () => store.memberships().filter(row => row.room === shared.room && (row.joined || row.left_reason))
+        const rows = current()
         const seen = new Set()
         for (const row of rows) {
           const keyOf = `${project}\0${shared.room}\0${row.agent.toLowerCase()}`
@@ -194,6 +195,8 @@ export function createSync({ stateRoot, chatRoot, now = Date.now, retryMs = 30_0
           }
         }
         for (const [keyOf, held] of mine) if (keyOf.startsWith(`${project}\0${shared.room}\0`) && !seen.has(keyOf)) {
+          // A name joined while this pass waited on the hub isn't in the rows read above.
+          if (current().some(row => row.agent.toLowerCase() === held.alias.toLowerCase())) continue
           try { await request('POST', '/v1/members', { project, room: shared.room, alias: held.alias, release: true }); mine.delete(keyOf) }
           catch (error) { memberRefused(error, shared.room, held.alias) }
         }
