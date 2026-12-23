@@ -225,6 +225,24 @@ test('a revoked device lets go of its names: the device paired again takes them,
   assert.deepEqual(mac.store.remoteMembers('bridge').map(r => [r.alias, r.device]).sort(), [['PCClosed', fresh.id], ['PCDesk', fresh.id]])
 })
 
+test('a name joined while the engine is part way through pushing members is not released', { timeout: 30_000 }, async t => {
+  const w = await world(t)
+  const { mac, pc } = w.devices
+  await mac.service.call('create_room', { room: 'bridge', title: 'Bridge', shared: true })
+  await until(() => pc.store.sharedRoom('bridge'), 'the room on the pc')
+  await join(pc, 'alice')
+  // The engine reads its rows, then waits on the hub, and bob joins during that wait: one pass gets
+  // the rows from before the join.
+  const memberships = pc.store.memberships, before = pc.store.memberships()
+  await join(pc, 'bob')
+  let calls = 0
+  pc.store.memberships = () => ++calls === 1 ? before : memberships.call(pc.store)
+  pc.sync.nudge()
+  await until(() => calls >= 3, 'that pass and the next one')
+  const { events } = await deviceRequest(loadDevice(pc.stateRoot), 'GET', '/v1/drain?cursor=0&wait=0')
+  assert.deepEqual(events.filter(e => e.type === 'member' && e.released).map(e => e.alias), [])
+})
+
 test('posts wait in the outbox while the hub is down and arrive once after it returns, across engine restarts', { timeout: 40_000 }, async t => {
   const w = await world(t)
   const { mac, pc } = w.devices
