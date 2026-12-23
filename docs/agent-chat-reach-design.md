@@ -36,7 +36,8 @@ Seen 2026-12-16/17:
    live nowhere in it.
 3. Otherwise, a closed holder elsewhere gets the mail only when the sender named its
    project or it wrote to the sender before (today's rule). A closed holder in another
-   project on this machine keeps today's routing (`leftIn`).
+   project on this machine keeps today's routing (`leftIn`). The "wrote before"
+   rule applies in a shared room too (missed in #54, fixed 2026-12-23).
 4. Otherwise the mail waits here for a session to join under that name (D4).
 
 ### D2. Addresses
