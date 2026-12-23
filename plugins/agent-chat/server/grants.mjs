@@ -298,7 +298,7 @@ export function createGrants({ stateRoot, device = { id: 'local', name: 'this ma
           const hit = change(state => {
             const e = Object.hasOwn(state.asks, String(body.id)) ? state.asks[body.id] : null
             if (!e || e.denied || !(statusOf(e) === 'waiting' || (e.ask.kind !== 'key' && running(e)))) return null
-            setDenied(e, Math.min(body.at, now()), plainReason(body.reason))
+            setDenied(e, Math.max(1, Math.min(body.at, now())), plainReason(body.reason))
             return e
           })
           if (hit) tellDenied(hit)

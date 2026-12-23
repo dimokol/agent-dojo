@@ -50,6 +50,8 @@ test('a PC request is approved on the Mac and wakes the PC session', async t => 
   const answer = await until(async () => { const s = await call('grant_status', { id: no.id }); return s.status !== 'waiting' && s }, 'the deny on the PC')
   assert.equal(answer.status, 'denied'); assert.equal(answer.verified, false); assert.equal(answer.reason, 'not today')
   await until(async () => (await call('inbox', {})).some(m => m.to === 'lead' && m.message.includes(`${no.id} was answered`)), 'the wake message for the deny')
+  const long = d.pc.grants.askStanding({ name: 'lead', project: 'tools', room: 'work', session: 'manual:one', ms: 3600_000, project_root: d.pc.projectRoot }); d.pc.grants.deny(long.id)
+  await until(async () => (await call('inbox', {})).some(m => m.message.startsWith(`Request ${long.id} was answered`)), 'the wake message for a denied standing go')
   const second = await call('ask_go', { action: 'another' })
   assert.deepEqual(await call('withdraw_go', { id: second.id }), { id: second.id, status: 'withdrawn' })
   await until(() => !d.mac.grants.list().some(x => x.id === second.id), 'the withdrawal on the Mac')

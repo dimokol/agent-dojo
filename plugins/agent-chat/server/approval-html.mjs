@@ -29,8 +29,8 @@ const c=await api('/api/challenge',{items:asks.map(a=>({id:a.id,hash:a.hash}))})
 const p=await navigator.credentials.get({publicKey:{challenge:un(c.challenge),allowCredentials:state.keys.map(id=>({type:'public-key',id:un(id),transports:['internal']})),userVerification:'required',timeout:120000}}),r=p.response
 await api('/api/approve',{payload:c.payload,assertion:{id:b64(p.rawId),client:b64(r.clientDataJSON),auth:b64(r.authenticatorData),sig:b64(r.signature)}})
 say(asks[0].kind==='key'?'Approved. The phone key is trusted on '+asks[0].device_name+'.':asks[0].device===state.device?'Approved. '+asks[0].name+' has been told.':'Approved and sent to '+asks[0].device_name+'.')}catch(e){fail(e)}finally{busy=false;load()}}
-async function deny(a,reason){if(busy)return;if(Date.now()-changed<1500)return say('The list just changed. Check it, then tap again.',true);busy=true;try{await api('/api/deny',{id:a.id,reason})
-denying=null;say(a.kind==='key'?'Denied. The phone key was not added.':a.device===state.device?'Denied. '+a.name+' has been told.':'Denied and sent to '+a.device_name+'.')}catch(e){fail(e)}finally{busy=false;load()}}
+async function deny(a,reason){if(busy||denying?.id!==a.id)return;if(Date.now()-changed<1500)return say('The list just changed. Check it, then tap again.',true);busy=true;try{await api('/api/deny',{id:a.id,reason})
+if(denying?.id===a.id)denying=null;say(a.kind==='key'?'Denied. The phone key was not added.':a.device===state.device?'Denied. '+a.name+' has been told.':'Denied and sent to '+a.device_name+'.')}catch(e){fail(e)}finally{busy=false;load()}}
 const show=focus=>{draw(true);document.getElementById(focus)?.focus()}
 // One request at a time has its deny form open. The form is kept across redraws, with what was typed.
 function denyForm(a){const f=$('form'),l=$('label','','Reason (optional)'),i=$('input'),r=$('div','row'),yes=$('button','no','Deny request'),keep=$('button','','Keep')
@@ -44,7 +44,7 @@ const done=await api('/api/enroll',{code,name:'phone',id:b64(p.rawId),client:b64
 say(done.waiting?'Not set up yet. Confirm this phone on the other computer\u2019s page, then reload.':'This phone is set up.')}catch(e){fail(e)}finally{busy=false;load()}}
 function item(a){const li=$('li');if(a.kind==='key'){li.append($('p','what','Trust a new phone key for '+a.key.origin+', ending '+a.key.id.slice(-6)),$('p','soft bad','Approve only if you are setting up a phone right now.'))}else if(a.kind==='standing'){li.append($('p','what','Standing go for '+time(a.ms)+': '+a.scope.join(', ')),$('p','soft','In any folder this session works in.'))}else{li.append($('p','what',a.action));for(const c of a.commands)li.append($('pre','',c));if(a.cwd)li.append($('p','soft','In '+a.cwd))}li.append($('p','soft',a.until?'Running until '+clock(a.until)+'. To end it, type: stop '+a.name:'Asked '+clock(a.created)));if(a.status==='waiting')li.append(denyPart(a));return li}
 function draw(force){const text=JSON.stringify([state.setup,state.typed,state.asks]);if(text===drawn&&!force)return;if(drawn&&text!==drawn)changed=Date.now();drawn=text
-if(denying&&!state.asks.some(a=>a.id===denying.id&&a.status==='waiting'))denying=null
+if(denying&&!state.asks.some(a=>a.id===denying.id&&a.status==='waiting')){denying=null;say('That request closed before you denied it.',true)}
 const held=denying?.form.contains(document.activeElement)?document.activeElement:null;list.replaceChildren();fill();held?.focus()}
 function fill(){
 if(state.setup){const s=$('section'),f=$('form'),l=$('label','','Set-up code'),i=$('input'),b=$('button','main','Set up this phone');l.htmlFor=i.id='code';i.autocomplete='off';i.maxLength=9;f.append($('h2','','Set up this phone'),l,i,b);f.onsubmit=setUp;s.append(f);list.append(s);return}

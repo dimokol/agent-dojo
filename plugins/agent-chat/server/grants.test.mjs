@@ -278,6 +278,7 @@ test('a deny from another device ends what has not run, and leaves what has', t 
   const claimed = w.ask(); w.approve([claimed]); w.g.status(claimed.id, 's1', { use: true }); deny(w, claimed.id); assert.equal(w.check(), false)
   const partly = w.ask({ commands: ['one', 'two'] }); w.approve([partly]); assert.equal(w.check({ command: 'one' }), true); deny(w, partly.id); assert.equal(w.check({ command: 'two' }), false)
   const ran = w.ask(); w.approve([ran]); assert.equal(w.check(), true); deny(w, ran.id); assert.equal(w.g.status(ran.id, 's1').status, 'used')
+  for (const at of [0, -5]) { const x = w.ask(); w.approve([x]); deny(w, x.id, { at }); assert.equal(w.check({ tool_use_id: `at${at}` }), false, `a deny timed ${at}`) }
   const s = standing(w); w.approve([s]); assert.equal(w.check({ command: 'git push' }), true); deny(w, s.id); assert.equal(w.check({ command: 'git push' }), false)
 })
 test('a late or malformed deny leaves an approved key and an open request alone', t => {
