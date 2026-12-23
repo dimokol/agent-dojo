@@ -523,6 +523,20 @@ async function segment(type, input, ctx) {
     default: return null
   }
 }
+// "usageFiles": true saves each account's limits to <dir>/usage-<config dir name>.json, e.g. usage-.claude-2.json,
+// when they change. Claude Code gives them only to the status line, and a session that works to a weekly budget
+// has to read them somewhere.
+const lastUsage = new Map()
+export function recordUsage(input, configDir = '') {
+  const rl = input?.rate_limits
+  if (!rl?.seven_day && !rl?.five_hour) return
+  const profile = path.basename(configDir || path.join(HOME, '.claude'))
+  const data = { profile, seven_day: rl.seven_day ?? null, five_hour: rl.five_hour ?? null }
+  const key = JSON.stringify(data)
+  if (lastUsage.get(profile) === key) return
+  lastUsage.set(profile, key)
+  try { fs.writeFileSync(path.join(DIR, `usage-${profile}.json`), JSON.stringify({ ...data, at: new Date().toISOString() }) + '\n') } catch {}
+}
 // The tab's Claude profile, named after its config dir: ~/.claude-work is "work", ~/.claude is "default".
 // With "defaultFile" (a file holding the profile new shells should use, e.g. ~/.claude-active-profile)
 // a tab on another profile shows its name in warnColor, because an app started before the default changed (VS Code)
@@ -558,6 +572,7 @@ export function accountText(spec, configDir = '') {
 export async function render(input, configDir = '', env = requestEnv('', configDir)) {
   const cfg = loadConfig()
   sample(cfg)
+  if (cfg.usageFiles) recordUsage(input, configDir)
   const sep = paint(cfg.colors?.separator ?? DEFAULT_COLORS.separator, cfg.separator ?? ' | ')
   const ctx = { cfg, env }
   const out = []

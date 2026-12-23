@@ -263,5 +263,22 @@ has "a fixed color still wins" "$(c 30)work${E}]" "$(acct "$WORK/h/.claude-work"
 printf '{"lines":[[{"type":"account","defaultFile":"~/active-profile"}]]}' > "$WORK/acct.json"
 has "off the default stays yellow" "${Y}work${E}]" "$(acct "$WORK/h/.claude-work")"
 
+echo "== usageFiles: each account's limits saved for other tools, only when turned on"
+# Why: a session keeping an account inside a weekly budget needs its limits, and only the status line gets them.
+usage() { SHARED_STATUSLINE_DIR="$WORK/u" SHARED_STATUSLINE_CONFIG="$WORK/usage.json" node --input-type=module -e "
+  const { pathToFileURL } = await import('node:url')
+  const { render } = await import(pathToFileURL('$WORK/bin/server.mjs').href)
+  await render(JSON.parse(process.argv[1]), process.argv[2])
+  process.exit(0)" "$1" "$2"; }
+LIM='{"rate_limits":{"seven_day":{"used_percentage":91.5,"resets_at":1}}}'
+mkdir -p "$WORK/u"
+printf '{"lines":[["model"]]}' > "$WORK/usage.json"
+usage "$LIM" /u/.claude-2
+[ -z "$(ls "$WORK/u")" ] && ok "off by default: nothing written" || bad "off by default" "$(ls "$WORK/u")"
+printf '{"usageFiles":true,"lines":[["model"]]}' > "$WORK/usage.json"
+usage "$LIM" /u/.claude-2; usage '{}' /u/.claude-work
+has "limits saved per account" '"profile":".claude-2","seven_day":{"used_percentage":91.5,"resets_at":1},"five_hour":null,"at":"' "$(cat "$WORK/u/usage-.claude-2.json" 2>/dev/null)"
+[ ! -e "$WORK/u/usage-.claude-work.json" ] && ok "no limits, no file" || bad "no limits, no file" "written"
+
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

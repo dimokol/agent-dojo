@@ -69,6 +69,8 @@ Each line is a list of segments: a name, or `{ "type", "color", "fallback" }`. C
 
 `"loadLog": true` (or `SHARED_STATUSLINE_LOAD_LOG=1`) appends one machine sample per 10 s, load, swap, free memory, the top 5 processes and `groups=` (count, CPU and memory summed per kind: claude, codex, vitest, tsc, next, browsers, ...), to `~/Library/Logs/machine-load.log` (macOS), `$XDG_STATE_HOME/shared-statusline/` (Linux) or `%LOCALAPPDATA%\shared-statusline\` (Windows). It's capped at 5 MB plus one older file. Off by default.
 
+`"usageFiles": true` saves each account's 5-hour and weekly limits, whenever they change, to `~/.cache/shared-statusline/usage-<config dir name>.json` (`usage-.claude-2.json`), so a script or a session can read them. Off by default.
+
 How it talks: a unix socket at `~/.cache/shared-statusline/sock` (mode 0600) on macOS and Linux. On Windows node can't listen on a socket file, so the server takes a random loopback port and writes it with a random token to `~/.cache/shared-statusline/endpoint`; the client sends the token. Windows has no load average, so the pressure row there shows CPU, RAM and disk, read inside the server (the Windows load log has CPU and RAM only). `pressure.sh` on its own reads Windows too, through one `powershell.exe` call: CPU, RAM, disk, and the commit charge in the swap slot, named `commit`.
 
 ### Other ways to show pressure
