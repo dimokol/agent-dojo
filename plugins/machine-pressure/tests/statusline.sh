@@ -228,5 +228,57 @@ out=$(node --input-type=module -e "
 has "found under LOCALAPPDATA on Windows" "win=$REL/releases/r1/statusline-name.mjs" "$out"
 has "not looked up there elsewhere" "mac=not-lad" "$out"
 
+echo "== account: the tab's profile, flagged when it isn't the saved default"
+# Why: on 2026-12-17 VS Code kept new tabs on one profile after the default was switched to another,
+# and nothing on screen said which account a session was using.
+printf '{"lines":[[{"type":"account","defaultFile":"~/active-profile"}]]}' > "$WORK/acct.json"
+acct() { env -u NO_COLOR HOME="$WORK/h" USERPROFILE="$WORK/h" SHARED_STATUSLINE_CONFIG="$WORK/acct.json" node --input-type=module -e "
+  const { pathToFileURL } = await import('node:url')
+  const { render } = await import(pathToFileURL('$WORK/bin/server.mjs').href)
+  console.log('[' + await render({}, process.argv[1]) + ']')
+  process.exit(0)" "$1"; }
+W=$(printf '\033[38;5;81m') Y=$(printf '\033[38;5;3m') E=$(printf '\033[39m')
+mkdir -p "$WORK/h"; echo work > "$WORK/h/active-profile"
+has "names the profile" "${W}work${E}]" "$(acct /u/.claude-work)"
+has "flags a tab off the default" "${Y}3${E}]" "$(acct /u/.claude-3)"
+printf 'work\r\n' > "$WORK/h/active-profile"
+has "Windows line ending in the file" "${W}work${E}]" "$(acct 'C:/Users/x/.claude-work')"
+rm "$WORK/h/active-profile"
+has "no saved default, plain claude" "${W}default${E}]" "$(acct '')"
+has "no saved default, a profile tab" "${Y}2${E}]" "$(acct /u/.claude-2)"
+printf '{"lines":[["account"]]}' > "$WORK/acct.json"
+echo 3 > "$WORK/h/active-profile"
+has "without defaultFile, never flagged" "${W}work${E}]" "$(acct /u/.claude-work)"
+# Each profile gets its own color by its place among the profile folders, so no name or color is written
+# in a config. Folders without Claude settings (.claude-shared) don't take a place.
+for p in .claude .claude-2 .claude-10 .claude-work; do mkdir -p "$WORK/h/$p"; echo '{}' > "$WORK/h/$p/settings.json"; done
+mkdir -p "$WORK/h/.claude-10-shared"
+c() { printf '\033[38;5;%sm' "$1"; }
+has "1st profile" "$(c 81)default${E}]" "$(acct '')"
+has "2nd profile" "$(c 213)2${E}]" "$(acct "$WORK/h/.claude-2")"
+has "3rd profile, numbers in order" "$(c 114)10${E}]" "$(acct "$WORK/h/.claude-10")"
+has "4th profile, a folder that isn't a profile skipped" "$(c 141)work${E}]" "$(acct "$WORK/h/.claude-work")"
+printf '{"lines":[[{"type":"account","color":30}]]}' > "$WORK/acct.json"
+has "a fixed color still wins" "$(c 30)work${E}]" "$(acct "$WORK/h/.claude-work")"
+printf '{"lines":[[{"type":"account","defaultFile":"~/active-profile"}]]}' > "$WORK/acct.json"
+has "off the default stays yellow" "${Y}work${E}]" "$(acct "$WORK/h/.claude-work")"
+
+echo "== usageFiles: each account's limits saved for other tools, only when turned on"
+# Why: a session keeping an account inside a weekly budget needs its limits, and only the status line gets them.
+usage() { SHARED_STATUSLINE_DIR="$WORK/u" SHARED_STATUSLINE_CONFIG="$WORK/usage.json" node --input-type=module -e "
+  const { pathToFileURL } = await import('node:url')
+  const { render } = await import(pathToFileURL('$WORK/bin/server.mjs').href)
+  await render(JSON.parse(process.argv[1]), process.argv[2])
+  process.exit(0)" "$1" "$2"; }
+LIM='{"rate_limits":{"seven_day":{"used_percentage":91.5,"resets_at":1}}}'
+mkdir -p "$WORK/u"
+printf '{"lines":[["model"]]}' > "$WORK/usage.json"
+usage "$LIM" /u/.claude-2
+[ -z "$(ls "$WORK/u")" ] && ok "off by default: nothing written" || bad "off by default" "$(ls "$WORK/u")"
+printf '{"usageFiles":true,"lines":[["model"]]}' > "$WORK/usage.json"
+usage "$LIM" /u/.claude-2; usage '{}' /u/.claude-work
+has "limits saved per account" '"profile":".claude-2","seven_day":{"used_percentage":91.5,"resets_at":1},"five_hour":null,"at":"' "$(cat "$WORK/u/usage-.claude-2.json" 2>/dev/null)"
+[ ! -e "$WORK/u/usage-.claude-work.json" ] && ok "no limits, no file" || bad "no limits, no file" "written"
+
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

@@ -198,6 +198,9 @@ test('a revoked device lets go of its names: the device paired again takes them,
   await join(pc, 'PCDesk')
   const old = loadDevice(pc.stateRoot), macId = loadDevice(mac.stateRoot).id
   const { project } = (await deviceRequest(old, 'GET', '/v1/drain?cursor=0&wait=0')).events.find(e => e.type === 'room')
+  // PCClosed exists only on the hub. A running pc engine would see a name its store doesn't have and
+  // release it, sometimes before the mac is checked, so the engine stops first.
+  await pc.sync.stop()
   await deviceRequest(old, 'POST', '/v1/members', { project, room: 'bridge', alias: 'PCClosed', joined: false })
   await until(() => ['PCDesk', 'PCClosed'].every(alias => mac.store.remoteMembers('bridge').some(r => r.alias === alias && r.device === old.id)), 'both pc names on the mac')
 
