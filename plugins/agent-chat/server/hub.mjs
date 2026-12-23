@@ -107,7 +107,7 @@ function validDirect(e) {
 }
 // A request for the user's go, its answer or its end (grants.mjs). Every other device gets it; each
 // checks a go's signature itself, so the hub only carries it.
-const GO_KINDS = ['ask', 'close', 'grant', 'stop', 'typed']
+const GO_KINDS = ['ask', 'close', 'grant', 'deny', 'stop', 'typed']
 const validGo = e => !!e && typeof e === 'object' && typeof e.id === 'string' && /^[A-Za-z0-9-]{8,128}$/.test(e.id) && GO_KINDS.includes(e.go) &&
   !!e.body && typeof e.body === 'object' && !Array.isArray(e.body) && JSON.stringify(e.body).length <= 64_000
 // A device's list of the names its sessions hold, in any room: alias, the project folder's name,

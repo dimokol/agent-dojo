@@ -11,14 +11,14 @@ const MIN = 60_000
 function world(t, { device = 'd-aaaaaaaaaaaa' } = {}) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agent-chat-grants-')))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
-  const clock = { t: 1_800_000_000_000 }, sent = [], granted = []
-  const g = createGrants({ stateRoot: path.join(dir, 'state'), device: { id: device, name: 'mac' }, now: () => clock.t, publish: e => sent.push(e), onGranted: a => granted.push(a.id) })
+  const clock = { t: 1_800_000_000_000 }, sent = [], granted = [], denied = []
+  const g = createGrants({ stateRoot: path.join(dir, 'state'), device: { id: device, name: 'mac' }, now: () => clock.t, publish: e => sent.push(e), onGranted: a => granted.push(a.id), onDenied: a => denied.push(a.id) })
   const phone = testPhone()
   g.addKey({ id: phone.id, key: phone.key, host: phone.host, origin: phone.origin, name: 'Pixel' })
   const ask = extra => g.ask({ name: 'lead', project: 'desk', room: 'r', session: 's1', cwd: dir, action: 'push feat/x', commands: ['git push origin feat/x'], ...extra })
   const approve = (asks, p = phone, opts) => { const payload = g.payload(asks.map(a => ({ id: a.id, hash: askHash(a) }))); return g.approve({ payload, assertion: p.sign(payload, opts) }) }
   const check = extra => g.check({ session: 's1', tool_use_id: 'u1', cwd: dir, command: 'git push origin feat/x', classes: ['pushes'], ...extra })
-  return { dir, clock, sent, granted, g, phone, ask, approve, check }
+  return { dir, clock, sent, granted, denied, g, phone, ask, approve, check }
 }
 
 test('a request is waiting, opens no guard, and turns granted once the phone confirms it', t => {
@@ -243,4 +243,57 @@ test('a refused go says why; use spends a go that lists commands too, and the gu
 test("the user's own standing request gets through an agent's 20 open requests", t => {
   const w = world(t); for (let i = 0; i < 20; i++) w.ask()
   assert.throws(() => w.ask(), /20 requests/); assert.equal(standing(w).kind, 'standing')
+})
+
+// Deny: unsigned like stop, since it can only hold work back.
+const FROM = { device: 'd-cccccccccccc', device_name: 'x' }
+test('a denied request says so with the reason, leaves the list, and can never be approved', t => {
+  const w = world(t), a = w.ask(); assert.deepEqual(w.g.deny(a.id, 'use a branch'), { id: a.id, status: 'denied' })
+  const s = w.g.status(a.id, 's1', { use: true })
+  assert.equal(s.status, 'denied'); assert.equal(s.verified, false); assert.equal(s.reason, 'use a branch'); assert.match(s.note, /approves nothing/)
+  assert.deepEqual(w.denied, [a.id]); assert.equal(w.g.list().length, 0); assert.equal(w.check(), false)
+  assert.throws(() => w.approve([a]), /no longer open/); assert.throws(() => w.g.deny(a.id), /no longer open/)
+  assert.deepEqual(w.g.withdraw(a.id, 's1'), { id: a.id, status: 'denied' }); assert.equal(w.g.status(a.id, 's1').status, 'denied')
+  assert.deepEqual(w.sent.map(e => e.go), ['ask', 'deny']); assert.deepEqual(w.granted, [])
+})
+test('a standing request and a new phone key can be denied; an unknown or expired request cannot', t => {
+  const w = world(t), s = standing(w), p = testPhone(), k = w.g.proposeKey({ id: p.id, key: p.key, host: p.host, origin: p.origin, name: 'x' })
+  w.g.deny(s.id); w.g.deny(k.id)
+  assert.equal(w.g.status(s.id, 's1').status, 'denied'); assert.equal('reason' in w.g.status(s.id, 's1'), false)
+  assert.throws(() => w.approve([k]), /no longer open/); assert.equal(w.g.keys().length, 1)
+  const a = w.ask(); w.clock.t += 25 * 60 * MIN
+  for (const id of [a.id, 'g-nope', '__proto__', undefined]) assert.throws(() => w.g.deny(id), /no longer open/)
+})
+test('a reason is one line of plain text, 300 characters at most, and emoji are fine', t => {
+  const w = world(t), reason = r => { const a = w.ask(); w.g.deny(a.id, r); return w.g.status(a.id, 's1').reason }
+  assert.equal(reason(' not\nnow \u202e\u200b'), 'not now'); assert.equal(reason('no \u2764\ufe0f'), 'no \u2764')
+  assert.equal([...reason('\u{1f600}'.repeat(400))].length, 300)
+  for (const none of ['', '  ', '\u200b', null, 5, {}]) assert.equal(reason(none), undefined)
+})
+test('a deny from another device ends what has not run, and leaves what has', t => {
+  const deny = (w, id, extra) => w.g.receive({ ...FROM, go: 'deny', body: { id, at: w.clock.t, reason: 'no', ...extra } })
+  const w = world(t), waiting = w.ask(); deny(w, waiting.id); assert.equal(w.g.status(waiting.id, 's1').status, 'denied'); assert.deepEqual(w.denied, [waiting.id])
+  deny(w, waiting.id, { reason: 'again' }); assert.equal(w.g.status(waiting.id, 's1').reason, 'no'); assert.equal(w.denied.length, 1)
+  const unused = w.ask(); w.approve([unused]); deny(w, unused.id); assert.equal(w.check(), false); assert.equal(w.g.status(unused.id, 's1').status, 'denied')
+  const claimed = w.ask(); w.approve([claimed]); w.g.status(claimed.id, 's1', { use: true }); deny(w, claimed.id); assert.equal(w.check(), false)
+  const partly = w.ask({ commands: ['one', 'two'] }); w.approve([partly]); assert.equal(w.check({ command: 'one' }), true); deny(w, partly.id); assert.equal(w.check({ command: 'two' }), false)
+  const ran = w.ask(); w.approve([ran]); assert.equal(w.check(), true); deny(w, ran.id); assert.equal(w.g.status(ran.id, 's1').status, 'used')
+  for (const at of [0, -5]) { const x = w.ask(); w.approve([x]); deny(w, x.id, { at }); assert.equal(w.check({ tool_use_id: `at${at}` }), false, `a deny timed ${at}`) }
+  const s = standing(w); w.approve([s]); assert.equal(w.check({ command: 'git push' }), true); deny(w, s.id); assert.equal(w.check({ command: 'git push' }), false)
+})
+test('a late or malformed deny leaves an approved key and an open request alone', t => {
+  const w = world(t), p = testPhone(), k = w.g.proposeKey({ id: p.id, key: p.key, host: p.host, origin: p.origin, name: 'x' }); w.approve([k])
+  w.g.receive({ ...FROM, go: 'deny', body: { id: k.id, at: w.clock.t } }); assert.equal(w.g.keys().length, 2)
+  const a = w.ask(); for (const body of [null, {}, { id: a.id }, { id: a.id, at: 'now' }, { id: '__proto__', at: w.clock.t }]) w.g.receive({ ...FROM, go: 'deny', body })
+  assert.equal(w.g.status(a.id, 's1').status, 'waiting')
+})
+test('two devices: a deny on one page wins over a go given on the other', t => {
+  const mac = world(t), pc = world(t, { device: 'd-bbbbbbbbbbbb' }), a = pc.ask()
+  mac.g.receive({ device: 'd-bbbbbbbbbbbb', device_name: 'pc', ...pc.sent.pop() }); mac.g.deny(a.id, 'no'); pc.approve([a])
+  pc.g.receive({ device: 'd-aaaaaaaaaaaa', device_name: 'mac', ...mac.sent.pop() }); mac.g.receive({ device: 'd-bbbbbbbbbbbb', device_name: 'pc', ...pc.sent.pop() })
+  assert.equal(pc.check(), false); assert.equal(pc.g.status(a.id, 's1').status, 'denied'); assert.equal(mac.g.list().length, 0)
+})
+test('a stop from another device with a zero timestamp still ends the go', t => {
+  const w = world(t), a = w.ask(); w.approve([a]); w.g.receive({ ...FROM, go: 'stop', body: { name: 'lead', at: 0 } })
+  assert.equal(w.check(), false); assert.equal(w.g.status(a.id, 's1').status, 'stopped')
 })

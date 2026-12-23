@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { createStore } from './store.mjs'
 import { createService } from './server.mjs'
@@ -21,9 +21,10 @@ async function world(t) {
   await service.call('create_room', { room: 'r', title: 'R' }); await service.call('join_room', { room: 'r', agent: 'lead', session: { id: 's1', runtime: 'manual' } })
   const env = { ...process.env, AGENT_CHAT_STATE_ROOT: stateRoot, AGENT_CHAT_ROOT: chatRoot, CLAUDE_CODE_SESSION_ID: 'none', PATH: `${path.dirname(process.execPath)}${path.delimiter}${process.env.PATH}` }
   const cli = (args, input = '') => spawnSync(process.execPath, [CLI, ...args], { input: typeof input === 'string' ? input : JSON.stringify(input), env, encoding: 'utf8' })
+  const cliAsync = args => new Promise((resolve, reject) => { const c = spawn(process.execPath, [CLI, ...args], { env, stdio: ['ignore', 'pipe', 'inherit'] }); let stdout = ''; c.stdout.on('data', d => stdout += d); c.on('error', reject); c.on('close', status => resolve({ status, stdout })) })
   // A release folder has no hooks/ beside it: there the installer's own hook runs the same command.
   const hook = prompt => fs.existsSync(HOOK) ? spawnSync('sh', [HOOK.replaceAll('\\', '/')], { input: JSON.stringify({ session_id: 'x', cwd: projectRoot, prompt }), env, encoding: 'utf8' }) : cli(['prompt'], { session_id: 'x', cwd: projectRoot, prompt })
-  return { base, projectRoot, stateRoot, chatRoot, service, cli, hook, grants: grantsFor({ stateRoot, chatRoot }) }
+  return { base, projectRoot, stateRoot, chatRoot, service, cli, cliAsync, hook, grants: grantsFor({ stateRoot, chatRoot }) }
 }
 const reply = r => { assert.equal(r.status, 0, r.stderr); return r.stdout ? JSON.parse(r.stdout) : null }
 
@@ -120,11 +121,22 @@ test('ask: no answer in time is a timeout, and the request is withdrawn', async 
   assert.deepEqual(await askGo({ title: 'T', detail: 'D', timeoutMs: 30, pollMs: 2, grants }), { result: 'timeout', grantId: 'g-aaaaaaaa' })
   assert.deepEqual(grants.calls.withdrawn, [{ id: 'g-aaaaaaaa', session: grants.calls.asks[0].session }])
 })
-test('ask: a request that ended without a go is not approved (the phone has no deny)', async () => {
+test('ask: a request that ended without an answer is a timeout', async () => {
   for (const ended of ['withdrawn', 'stopped', 'expired']) {
     const grants = fakeGrants(['waiting', ended])
     assert.equal((await askGo({ title: 'T', detail: 'D', timeoutMs: 5000, pollMs: 1, grants })).result, 'timeout', ended)
   }
+})
+test('ask: a deny on the phone ends the wait at once', async t => {
+  const w = await world(t), waiting = askGo({ title: 'T', detail: 'D', timeoutMs: 5000, pollMs: 5, grants: w.grants })
+  let open; while (!(open = w.grants.list()[0])) await new Promise(r => setTimeout(r, 5))
+  w.grants.deny(open.id); assert.deepEqual(await waiting, { result: 'denied', grantId: open.id })
+  assert.equal(w.grants.status(open.id, open.session).status, 'denied')
+})
+test('ask from the command line: a deny exits 1 with its JSON line', async t => {
+  const w = await world(t), stop = setInterval(() => { const open = w.grants.list()[0]; if (open) w.grants.deny(open.id) }, 20); t.after(() => clearInterval(stop))
+  const r = await w.cliAsync(['ask', '--title', 'T', '--detail', 'D', '--timeout-ms', '15000'])
+  assert.equal(r.status, 1); assert.equal(JSON.parse(r.stdout).result, 'denied')
 })
 test('ask: a go the spend no longer verifies keeps waiting, then times out', async () => {
   let n = 0

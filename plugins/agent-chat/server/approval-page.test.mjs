@@ -79,3 +79,13 @@ test('a second phone set up with a code still waits for the first to confirm it'
   w.code('ABCD-EFGH'); const done = await w.enroll(); assert.deepEqual(done.json, { ok: true, waiting: true })
   assert.deepEqual(w.grants.keys().map(k => k.id), [first.id]); assert.equal((await w.send('GET', '/api/state')).json.asks[0].kind, 'key')
 })
+
+test('a request is denied without a passkey, by the owner only, once', async t => {
+  const w = await world(t), a = w.ask(), body = { id: a.id, reason: 'not now' }
+  for (const h of [{ 'tailscale-user-login': 'x@example.com' }, { origin: 'https://evil.example' }]) assert.equal((await w.send('POST', '/api/deny', body, h)).status, 403)
+  assert.equal(w.grants.status(a.id, 's').status, 'waiting')
+  assert.deepEqual((await w.send('POST', '/api/deny', body)).json, { denied: 1 })
+  assert.equal(w.grants.status(a.id, 's').status, 'denied'); assert.equal(w.grants.status(a.id, 's').reason, 'not now')
+  assert.equal((await w.send('GET', '/api/state')).json.asks.length, 0)
+  for (const bad of [body, {}, { id: 'g-nope' }]) { const r = await w.send('POST', '/api/deny', bad); assert.equal(r.status, 400); assert.match(r.json.error, /no longer open/) }
+})

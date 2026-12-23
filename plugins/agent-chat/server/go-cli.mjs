@@ -62,9 +62,9 @@ function check(args) {
 
 // A request from a job with no session, the same kind a session's ask_go raises: shown on the approval
 // page and confirmed with the phone's passkey. It lists no command, so its go lets no guard run one.
-// Only grant_status's verified: true counts, and the go is spent at once. The page has no deny, so
-// anything but a go before timeoutMs is 'timeout', and the request is withdrawn so it can't be
-// approved later.
+// Only grant_status's verified: true counts, and the go is spent at once. A deny on
+// the page is 'denied'; anything else but a go before timeoutMs is 'timeout', and the request is
+// withdrawn so it can't be approved later.
 export const ASK_NAME = 'install'
 export async function askGo({ title, detail, timeoutMs, grants, pollMs = 2000 }) {
   if (typeof title !== 'string' || !title.trim()) throw new Error('ask needs --title')
@@ -77,6 +77,7 @@ export async function askGo({ title, detail, timeoutMs, grants, pollMs = 2000 })
     for (;;) {
       const { status, verified } = grants.status(id, session)
       if (verified === true && grants.status(id, session, { use: true }).verified === true) return done('approved')
+      if (status === 'denied') return done('denied')
       if (status !== 'waiting' && status !== 'granted') return done('timeout')
       if (Date.now() >= deadline) break
       await new Promise(resolve => setTimeout(resolve, Math.min(pollMs, Math.max(1, deadline - Date.now()))))
