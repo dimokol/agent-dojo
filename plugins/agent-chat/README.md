@@ -301,7 +301,11 @@ deny wins for whatever has not run yet. Update every machine: an older one ignor
 
 In any Claude tab, as the whole prompt:
 
-- `go <name>` puts that session's requests at the top of the page. It approves nothing by itself.
+- `go <name>` in that session's own tab reaches it as your answer to what it last asked there. Its
+  one-time requests leave the page, so there is nothing to confirm on the phone. `grant_status` does
+  not call it verified: only the phone proves that the go came from you.
+- `go <name>` in any other tab puts that session's requests at the top of the page. It approves
+  nothing by itself.
 - `go <name> standing 3h` asks for a standing go on commits and pushes. Add `for merges, deploys`
   (or `force pushes`, `deletes`, `unread closes`) to name something else.
 - `stop <name>` ends every go that session has, on every machine. It needs no phone.
