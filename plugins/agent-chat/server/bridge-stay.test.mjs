@@ -11,6 +11,8 @@ import path from 'node:path'
 import { spawn, execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { INSTRUCTIONS } from './server.mjs'
+import { tools } from './tools.mjs'
+import { header } from './bridge-tools.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const windows = process.platform === 'win32'
@@ -88,13 +90,12 @@ test('bridge: with no daemon it answers by itself inside the start-up window, th
   assert.equal(init.result.protocolVersion, '2025-03-26')
   assert.deepEqual(init.result.capabilities, { tools: { listChanged: true } })
   assert.equal(init.result.instructions, INSTRUCTIONS)
-  // The tool list waits longer, then comes back empty; a call gets "still starting".
+  // The tool list is the real one, so the tab keeps its tools; a call gets "busy or still starting".
   const list = await tab.request('tools/list')
-  assert.deepEqual(list.result, { tools: [] })
-  assert.ok(list.at - started >= 1875, `listed after ${Math.round(list.at - started)} ms`)
+  assert.deepEqual(list.result, { tools })
   const call = await tab.request('tools/call', listRooms)
   assert.equal(call.result.isError, true)
-  assert.match(call.result.content[0].text, /still starting/)
+  assert.match(call.result.content[0].text, /busy or still starting.*not done/)
   assert.match(tab.stderr(), /did not answer in 1 s; answering here and still trying/)
 
   fx.daemon()
@@ -153,4 +154,8 @@ test('bridge-core.h carries server.mjs INSTRUCTIONS for its own initialize answe
   const header = fs.readFileSync(path.join(here, 'bridge-core.h'), 'utf8')
   const quoted = /#define BRIDGE_INSTRUCTIONS "((?:[^"\\]|\\.)*)"/.exec(header)[1]
   assert.equal(JSON.parse(`"${quoted}"`), INSTRUCTIONS)
+})
+
+test('bridge-tools.h carries tools.mjs; after a change run bridge-tools.mjs and build the bridges again', () => {
+  assert.equal(fs.readFileSync(path.join(here, 'bridge-tools.h'), 'utf8').replaceAll('\r', ''), header())
 })

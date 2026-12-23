@@ -375,14 +375,20 @@ export function createStore({ root: givenRoot, projectRoot, stateRoot = path.joi
       })
     },
     // Who holds an alias in a shared room on another device, as the hub last said.
-    setRemoteMember(room, member) {
-      identifier(room, 'room')
+    setRemoteMember(room, member) { return this.setRemoteMembers([{ ...member, room }]) },
+    // The hub sends a device's whole list at once. One transaction for all of it: each one rereads the
+    // state, routes every room and may write the file, so one per row blocked the daemon for minutes.
+    setRemoteMembers(rows) {
+      for (const { room } of rows) identifier(room, 'room')
+      if (!rows.length) return
       return transact(state => {
-        const rs = state.rooms[room] ||= { routed_cursor: records(room).length, members: {} }
-        const keyOf = String(member.alias).toLowerCase()
-        rs.remote_members ??= {}
-        if (member.released) delete rs.remote_members[keyOf]
-        else rs.remote_members[keyOf] = { alias: member.alias, device: member.device, device_name: member.device_name ?? member.device, participant: member.participant, joined: member.joined === true, runtime: member.runtime ?? null }
+        for (const { room, ...member } of rows) {
+          const rs = state.rooms[room] ||= { routed_cursor: records(room).length, members: {} }
+          const keyOf = String(member.alias).toLowerCase()
+          rs.remote_members ??= {}
+          if (member.released) delete rs.remote_members[keyOf]
+          else rs.remote_members[keyOf] = { alias: member.alias, device: member.device, device_name: member.device_name ?? member.device, participant: member.participant, joined: member.joined === true, runtime: member.runtime ?? null }
+        }
       })
     },
     hasMessage(room, id) { try { return present() && indexed(identifier(room, 'room')).has(id) } catch { return false } },
