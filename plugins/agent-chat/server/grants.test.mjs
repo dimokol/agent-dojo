@@ -293,3 +293,7 @@ test('two devices: a deny on one page wins over a go given on the other', t => {
   pc.g.receive({ device: 'd-aaaaaaaaaaaa', device_name: 'mac', ...mac.sent.pop() }); mac.g.receive({ device: 'd-bbbbbbbbbbbb', device_name: 'pc', ...pc.sent.pop() })
   assert.equal(pc.check(), false); assert.equal(pc.g.status(a.id, 's1').status, 'denied'); assert.equal(mac.g.list().length, 0)
 })
+test('a stop from another device with a zero timestamp still ends the go', t => {
+  const w = world(t), a = w.ask(); w.approve([a]); w.g.receive({ ...FROM, go: 'stop', body: { name: 'lead', at: 0 } })
+  assert.equal(w.check(), false); assert.equal(w.g.status(a.id, 's1').status, 'stopped')
+})

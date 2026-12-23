@@ -198,7 +198,7 @@ export function createGrants({ stateRoot, device = { id: 'local', name: 'this ma
     const wanted = name.toLowerCase()
     state.stops[wanted] = Math.max(state.stops[wanted] ?? 0, at)
     const hits = Object.values(state.asks).filter(e => (e.ask.name.toLowerCase() === wanted || (mine(e) && sessions.includes(e.ask.session))) && (running(e) || (e.ask.kind === 'standing' && statusOf(e) === 'waiting')))
-    for (const entry of hits) entry.stopped = at
+    for (const entry of hits) entry.stopped = Math.max(1, at)   // 0 would read as not stopped
     return hits.length
   }
   // stopped too, so whatever skips a stopped go skips a denied one.
