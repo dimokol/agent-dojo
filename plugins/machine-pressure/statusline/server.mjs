@@ -523,6 +523,18 @@ async function segment(type, input, ctx) {
     default: return null
   }
 }
+// The tab's Claude profile, named after its config dir: ~/.claude-dimo is "dimo", ~/.claude is "default".
+// With "defaultFile" (a file holding the profile new shells should use, e.g. ~/.claude-active-profile)
+// a tab on another profile shows its name in warnColor, because an app started before the default changed (VS Code)
+// keeps opening tabs on the old one.
+export function accountText(spec, configDir = '') {
+  const base = path.basename(String(configDir).replace(/\\/g, '/'))
+  const name = !configDir || base === '.claude' ? 'default' : base.replace(/^\.claude-/, '')
+  if (!spec.defaultFile) return { text: name }
+  let want = 'default'
+  try { want = fs.readFileSync(String(spec.defaultFile).replace(/^~(?=[\\/])/, os.homedir()), 'utf8').trim() || 'default' } catch {}
+  return { text: name, warn: want !== name }
+}
 export async function render(input, configDir = '', env = requestEnv('', configDir)) {
   const cfg = loadConfig()
   sample(cfg)
@@ -541,6 +553,7 @@ export async function render(input, configDir = '', env = requestEnv('', configD
         continue
       }
       if (spec.type === 'text') { if (spec.text) parts.push(paint(spec.color ?? null, spec.text)); continue }
+      if (spec.type === 'account') { const a = accountText(spec, configDir); parts.push(paint(a.warn ? spec.warnColor ?? 'yellow' : spec.color ?? 'white', a.text)); continue }
       const text = (await segment(spec.type, input, ctx)) || spec.fallback
       if (text) parts.push(paint(spec.color ?? cfg.colors?.[spec.type] ?? DEFAULT_COLORS[spec.type] ?? null, text))
     }
