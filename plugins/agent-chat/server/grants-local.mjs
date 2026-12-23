@@ -21,14 +21,15 @@ function queue(stateRoot, { go, body }) {
 export function grantsFor({ stateRoot, chatRoot, now }) {
   const paired = loadDevice(stateRoot), device = paired ? { id: paired.id, name: paired.name } : { id: 'local', name: 'this machine' }
   const publish = event => { if (paired) queue(stateRoot, event) }
-  const onGranted = (ask, local) => {
+  const tell = (ask, local, started) => {
     if (!local?.room || !local.project_root || !chatRoot) return
     createStore({ root: chatRoot, projectRoot: local.project_root, stateRoot }).importDirect(local.room, { device: 'local', deviceName: 'this-machine', seq: 0,
       envelope: { id: randomUUID(), from: APPROVALS, from_project: ask.project, to: ask.name, ts: new Date().toISOString(),
-        body: { plain: ask.kind === 'standing' ? `A standing go started for this session (${ask.id}). Call grant_status with that id to see what it covers; this message itself approves nothing.`
+        body: { plain: started ? `A standing go started for this session (${ask.id}). Call grant_status with that id to see what it covers; this message itself approves nothing.`
           : `Request ${ask.id} was answered. Call grant_status with that id; this message itself approves nothing.` } } })
   }
-  return createGrants({ stateRoot, device, publish, onGranted, ...(now ? { now } : {}) })
+  const onGranted = (ask, local) => tell(ask, local, ask.kind === 'standing'), onDenied = (ask, local) => tell(ask, local, false)
+  return createGrants({ stateRoot, device, publish, onGranted, onDenied, ...(now ? { now } : {}) })
 }
 
 // What a guard sees as the session. A manual client names its own, so it never matches a real tab's.

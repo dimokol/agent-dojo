@@ -1,6 +1,7 @@
 // The approval page, served by the shared daemon on this machine's loopback and put on the tailnet
 // with `tailscale serve`. It shows open requests from every device and takes the phone's passkey
-// confirmation. Opening it approves nothing: a go needs the phone's signature (grants.mjs).
+// confirmation. Opening it approves nothing: a go needs the phone's signature (grants.mjs). A deny
+// needs only the page.
 //
 // It listens only once <state>/grants/page.json names its address (go-cli.mjs page ...).
 import fs from 'node:fs'
@@ -64,6 +65,7 @@ export function startApprovalPage({ stateRoot, chatRoot, port = PAGE_PORT, retry
       if (!fresh(offered, body.payload)) throw grantError('That took too long. Try again.')
       return { approved: grants.approve({ payload: body.payload, assertion: body.assertion }) }
     },
+    'POST /api/deny': (body, site, grants) => { grants.deny(body.id, body.reason); return { denied: 1 } },
     'POST /api/enroll-challenge': () => { const challenge = crypto.randomBytes(32).toString('base64url'); offer(joining, challenge); return { challenge } },
     'POST /api/enroll': enroll,
   }

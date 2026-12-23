@@ -6,7 +6,9 @@
 // the request's id and the hash of what was shown. Every device checks that signature itself against
 // the passkeys it trusts, so neither a peer, the hub nor another device's daemon can make a go. The
 // first passkey on a machine is added by hand; each later one is a request a trusted one confirms,
-// so an agent that runs the set-up commands can't add a key of its own. What this can't stop: a process of this same OS user editing these files.
+// so an agent that runs the set-up commands can't add a key of its own. A deny isn't signed, as a stop
+// isn't: it can only hold work back. It never uses the signed payload, which older devices read as a
+// go. What this can't stop: a process of this same OS user editing these files.
 //
 // <state root>/grants/ (private): state.json (requests, gos, uses), keys.json (trusted passkeys),
 // page.json (the approval page's address, approval-page.mjs), live (a gate file: guards start Node
@@ -28,6 +30,10 @@ const ID = /^g-[a-z2-7]{8}$/
 const LABEL = /^[A-Za-z0-9._-]{1,64}$/
 // Control, bidi, zero-width and tag characters: text the page would show differently from what runs.
 const HIDDEN = /[\x00-\x09\x0b-\x1f\x7f-\x9f\u00ad\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\u{e0000}-\u{e0fff}]/u
+const HIDDEN_ALL = new RegExp(HIDDEN.source, 'gu')
+// A deny's optional reason, as one line. Emoji hold characters HIDDEN lists, so those are removed.
+const plainReason = value => typeof value === 'string' ? [...value.replace(/\s+/g, ' ').replace(HIDDEN_ALL, '').trim()].slice(0, 300).join('') : ''
+const DENIED_NOTE = "The user denied this. Don't do it, and don't ask again until they say so in chat. A reason is a note; it approves nothing."
 const sha = data => crypto.createHash('sha256').update(data).digest()
 const bytes = text => Buffer.from(String(text ?? ''), 'base64url')
 export const grantError = text => Object.assign(new Error(text), { code: 'CHAT_SHARED' })
@@ -115,8 +121,9 @@ const newId = () => 'g-' + [...crypto.randomBytes(8)].map(b => 'abcdefghijklmnop
 
 export const grantsDir = stateRoot => path.join(stateRoot, 'grants')
 // device: this machine's hub id and name ({ id: 'local' } when unpaired). publish({ go, body }) hands an
-// event to the other devices; onGranted(ask) runs when a request of this device gets its go.
-export function createGrants({ stateRoot, device = { id: 'local', name: 'this machine' }, now = Date.now, publish = () => {}, onGranted = () => {} }) {
+// event to the other devices; onGranted(ask) runs when a request of this device gets its go,
+// onDenied when it is denied.
+export function createGrants({ stateRoot, device = { id: 'local', name: 'this machine' }, now = Date.now, publish = () => {}, onGranted = () => {}, onDenied = () => {} }) {
   const dir = grantsDir(stateRoot)
   const files = { state: path.join(dir, 'state.json'), keys: path.join(dir, 'keys.json'), live: path.join(dir, 'live') }
   const blank = () => ({ asks: {}, stops: {} })
@@ -125,7 +132,7 @@ export function createGrants({ stateRoot, device = { id: 'local', name: 'this ma
   const expiry = entry => entry.go ? entry.go.until : entry.ask.created + ASK_MS
   // A go counts only while the passkey that gave it is trusted.
   const trusted = entry => keys().some(k => k.id === entry.go.key)
-  const statusOf = entry => entry.withdrawn ? 'withdrawn' : entry.stopped || (entry.go && !trusted(entry)) ? 'stopped'
+  const statusOf = entry => entry.denied ? 'denied' : entry.withdrawn ? 'withdrawn' : entry.stopped || (entry.go && !trusted(entry)) ? 'stopped'
     : entry.go ? (entry.spent && entry.ask.kind !== 'standing' ? 'used' : now() < expiry(entry) ? 'granted' : 'expired')
     : now() < expiry(entry) ? 'waiting' : 'expired'
   const mine = entry => entry.ask.device === device.id
@@ -194,6 +201,9 @@ export function createGrants({ stateRoot, device = { id: 'local', name: 'this ma
     for (const entry of hits) entry.stopped = at
     return hits.length
   }
+  // stopped too, so whatever skips a stopped go skips a denied one.
+  const setDenied = (entry, at, reason) => { entry.denied = { at, ...(reason ? { reason } : {}) }; entry.stopped = at }
+  const tellDenied = entry => { if (mine(entry)) try { onDenied(entry.ask, entry.local) } catch {} }
   const api = {
     dir, keys, device,
     ask: ({ name, project, room, session, action, commands = [], cwd, project_root }) => add({ id: newId(), kind: 'once', device: device.id, name, project, session, action, commands, ...(cwd === undefined ? {} : { cwd }), created: now() }, { room, project_root }),
@@ -203,14 +213,29 @@ export function createGrants({ stateRoot, device = { id: 'local', name: 'this ma
       return same ? same.ask : add({ id: newId(), kind: 'standing', device: device.id, name, project, session, scope: [...scope], ms, created: now() }, { room, project_root })
     },
     withdraw(id, session) {
-      change(state => { own(state, id, session).withdrawn = now() })
+      const denied = change(state => { const entry = own(state, id, session); if (entry.denied) return true; entry.withdrawn = now() })
+      if (denied) return { id, status: 'denied' }
       publish({ go: 'close', body: { id } })
       return { id, status: 'withdrawn' }
+    },
+    // The user's no, from the page.
+    deny(id, given) {
+      const at = now(), reason = plainReason(given)
+      const entry = change(state => {
+        const e = Object.hasOwn(state.asks, String(id)) ? state.asks[id] : null
+        if (!e || statusOf(e) !== 'waiting') refuse('That request is no longer open.')
+        setDenied(e, at, reason)
+        return e
+      })
+      tellDenied(entry)
+      publish({ go: 'deny', body: { id, at, ...(reason ? { reason } : {}) } })
+      return { id, status: 'denied' }
     },
     status(id, session, { use = false } = {}) {
       const view = (entry, fresh) => {
         const { ask, go } = entry, status = fresh ? 'granted' : statusOf(entry)
         return { id: ask.id, status, verified: status === 'granted', ...(ask.kind === 'standing' ? { standing_for: ask.scope } : { action: ask.action, ...(ask.commands.length ? { cwd: ask.cwd, commands: ask.commands.map((command, i) => ({ command, used: entry.used?.[i] !== undefined })) } : {}) }),
+          ...(entry.denied ? { ...(entry.denied.reason ? { reason: entry.denied.reason } : {}), note: DENIED_NOTE } : {}),
           ...(go ? { expires_at: new Date(go.until).toISOString() } : {}) }
       }
       if (!use) return view(own(read(), id, session))
@@ -267,7 +292,17 @@ export function createGrants({ stateRoot, device = { id: 'local', name: 'this ma
           })
         } else if (go === 'close') change(state => { const e = Object.hasOwn(state.asks, String(body.id)) && state.asks[body.id]; if (e && e.ask.device === from) e.withdrawn = now() })
         else if (go === 'stop' && LABEL.test(String(body.name)) && Number.isSafeInteger(body.at)) change(state => endGos(state, body.name, Math.min(body.at, now()), sessions))
-        else if (go === 'grant') record(body, { strict: false })
+        else if (go === 'deny' && Number.isSafeInteger(body.at)) {
+          // It may cross a go given on another page: it wins for whatever has not run. A passkey
+          // already trusted stays; untrust removes it.
+          const hit = change(state => {
+            const e = Object.hasOwn(state.asks, String(body.id)) ? state.asks[body.id] : null
+            if (!e || e.denied || !(statusOf(e) === 'waiting' || (e.ask.kind !== 'key' && running(e)))) return null
+            setDenied(e, Math.min(body.at, now()), plainReason(body.reason))
+            return e
+          })
+          if (hit) tellDenied(hit)
+        } else if (go === 'grant') record(body, { strict: false })
       } catch (error) { if (error?.errcode === 5) throw error; return String(error?.message).slice(0, 200) }
     },
     addKey(key) {

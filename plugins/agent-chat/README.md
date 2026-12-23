@@ -294,6 +294,11 @@ A session that needs your go can ask for it with `ask_go`. You approve on a page
 confirmed with a passkey your phone unlocks. `grant_status` is the only thing that tells the
 session you did. With the hub, a request from one machine can be approved on another machine's page.
 
+Each request also has a Deny button, with an optional reason. Denying needs no passkey, since it can
+only hold work back. The session is woken, `grant_status` says `denied` with your reason, and it is
+told not to ask again until you say so in chat. If a deny and a go given on two machines cross, the
+deny wins for whatever has not run yet. Update every machine: an older one ignores a deny.
+
 In any Claude tab, as the whole prompt:
 
 - `go <name>` puts that session's requests at the top of the page. It approves nothing by itself.
