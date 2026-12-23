@@ -9,6 +9,10 @@
 import crypto from 'node:crypto'
 
 export const PROTOCOL = '1'
+// The hub accepts its own protocol and the one before it, so a release can install on devices one
+// at a time while the hub stays up. A device on a newer protocol than the hub is refused.
+export const acceptedProtocols = current => [String(current), String(Number(current) - 1)].filter((p, i) => i === 0 || Number(p) >= 1)
+export const ACCEPTED_PROTOCOLS = acceptedProtocols(PROTOCOL)
 export const PROTOCOL_HEADER = 'agent-chat-protocol'
 export const DEFAULT_PORT = 47390
 export const MAX_SKEW_MS = 5 * 60_000

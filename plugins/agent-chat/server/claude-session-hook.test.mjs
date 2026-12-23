@@ -215,3 +215,12 @@ test('restore tries again while the replaced tab is still running, and keeps wha
   const stuck=await restoreUntilFree(()=>(n++,{restored:[],conflicts:[{room:'b',agent:'PM'}]}),{sleep:async()=>{}})
   assert.equal(n,8);assert.equal(stuck.conflicts.length,1)
 })
+test('a tab the refresh job could not restart sees the restart notice once, at its next prompt',t=>{
+  const f=noticeFixture(t),file=path.join(noticeDirectory(f.stateRoot),`session-${CONVERSATION}.refresh.gate`)
+  const prompt={session_id:CONVERSATION,hook_event_name:'UserPromptSubmit',prompt:'hello',cwd:f.project}
+  fs.writeFileSync(file,'',{mode:0o600})
+  const message=JSON.parse(f.run(['--flags'],prompt,{CLAUDE_CODE_SESSION_ID:CONVERSATION}))
+  assert.equal(message.systemMessage,'agent-chat updated; restart to pick it up')
+  assert.equal(fs.existsSync(file),false)
+  assert.equal(f.run(['--flags'],prompt,{CLAUDE_CODE_SESSION_ID:CONVERSATION}),'{}')
+})

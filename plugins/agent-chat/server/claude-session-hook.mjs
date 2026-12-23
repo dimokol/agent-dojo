@@ -81,6 +81,15 @@ function restoreNotice() {
   if(!UUID.test(launch??''))return []
   try {const stat=fs.lstatSync(restoreGateFile(stateRoot,launch));return stat.isFile()&&ownedByMe(stat)?[RESTORE_LINE]:[]}catch{return []}
 }
+// The refresh job left this tab on an older release (it never went quiet in 24 h): say so once.
+export const REFRESH_LINE='agent-chat updated; restart to pick it up'
+function refreshNotice(input) {
+  for(const id of new Set([process.env.CLAUDE_CODE_SESSION_ID,input?.session_id].filter(id=>UUID.test(id??'')))){
+    const file=path.join(noticeDirectory(stateRoot),`session-${id}.refresh.gate`)
+    try {const stat=fs.lstatSync(file);if(stat.isFile()&&ownedByMe(stat)){fs.rmSync(file,{force:true});return [REFRESH_LINE]}}catch{}
+  }
+  return []
+}
 // "Checking" is true only before or during the one attempt; a failed attempt
 // is reported by the failure line and never retried automatically.
 export function verificationNotice(getVersion=currentVersion,verified=version=>isVerifiedVersion(version,{stateRoot}),status=version=>verificationStatus(version,{stateRoot}).status) {
@@ -247,6 +256,7 @@ async function main(messages) {
   if(prompt){
     messages.push(...await retryAtPrompt(input))
     messages.push(...restoreNotice())
+    messages.push(...refreshNotice(input))
     messages.push(...unreadNotice(input))
     process.stdout.write(JSON.stringify(context(messages)));return
   }
