@@ -256,8 +256,9 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
     refuseRemoteHandoff(places[0])
     return places.length ? { direct: true, device: places[0].device, device_name: places[0].device_name, project: places[0].project, joined: places[0].joined } : null
   }
-  const closedThere = to => {
-    const row = directRows(to).find(entry => !entry.joined && !entry.handoff)
+  // In a shared room, naming this same project keeps the mail in the room, so only another project is offered.
+  const closedThere = (to, shared) => {
+    const row = directRows(to).find(entry => !entry.joined && !entry.handoff && !(shared && entry.project === store.project))
     return row ? ` A session of that name closed on ${row.device_name} (project ${row.project}); pass project to send it there instead.` : ''
   }
   // Addresses for a name in an error or the who list: name@device/project, or name@project when
@@ -388,7 +389,10 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
           (shared && store.remoteMembers(args.room).some(row => String(row.alias).toLowerCase() === lower))) return null
       } catch { return null }
     }
-    if (shared && !crosses) return onlyLivePlace(to, args.from)
+    // Live nowhere: a closed name on another device that wrote to this sender gets its answer there
+    // (2026-12-23: the answer to a closed Mac session waited in the PC's shared room for good).
+    if (shared && !crosses) return onlyLivePlace(to, args.from) ??
+      (!nameKnownHere(to) && directRows(to).some(row => wroteBefore(row, args.from)) ? directRoute(to, { from: args.from }) : null)
     // A name known in this project waits here, unless it is live nowhere here and live in one place
     // elsewhere: live beats closed.
     if (nameKnownHere(to)) return liveHere(to) ? null : onlyLivePlace(to, args.from)
@@ -1039,7 +1043,7 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
                 : absent === 'closed'
                 ? { agent: current, state: 'held', reason: 'closed', detail: 'Its tab closed; the mail waits until that name is back in this room.' }
                 : nameKnownHere(to) ? { agent: current, state: 'held', reason: 'not_in_room', detail: 'Not in this room now (left, elsewhere or never joined); the mail waits until that name is back in it.' }
-                : { agent: current, state: 'held', reason: 'not_yet_in_project', detail: (seenElsewhere(to).length || directRows(to).length) ? `Nobody named ${to} has joined any room in this project (${store.project}) yet; the mail waits until a session joins under that name. Rooms are per project.${store.sharedRoom(args.room) ? '' : closedThere(to)}` : `Nobody has the name ${to} on any device; the mail waits here until a session joins under it.` }),
+                : { agent: current, state: 'held', reason: 'not_yet_in_project', detail: (seenElsewhere(to).length || directRows(to).length) ? `Nobody named ${to} has joined any room in this project (${store.project}) yet; the mail waits until a session joins under that name. Rooms are per project.${closedThere(to, store.sharedRoom(args.room))}` : `Nobody has the name ${to} on any device; the mail waits here until a session joins under it.` }),
                 ...(renamed ? { note: `sent to ${current} (renamed from ${to})` } : {}) })
             }
           } catch { delivery = [{ agent: null, state: 'held', reason: 'not_run', detail: 'Delivery did not run; the post is stored and is routed on the next post or read in this room.' }] }
