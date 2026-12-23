@@ -26,7 +26,7 @@ const stdin = () => { try { return JSON.parse(fs.readFileSync(0, 'utf8')) } catc
 const dir = () => { ensureDirectory(stateRoot); ensureDirectory(grants.dir); return grants.dir }
 
 function prompt() {
-  const typed = parseGo(stdin()?.prompt)
+  const input = stdin(), typed = parseGo(input?.prompt)
   if (!typed) return
   const say = reason => process.stdout.write(JSON.stringify({ decision: 'block', reason: `agent-chat: ${reason}` }))
   const { verb, name } = typed
@@ -36,8 +36,21 @@ function prompt() {
       // "go ahead" is an ordinary prompt; "go some-lane" is a name typed wrong.
       return name.includes('-') ? say(`no session is called ${name}; nothing was ${verb === 'stop' ? 'stopped' : 'approved'}.`) : undefined
     }
+    if (verb === 'go' && !typed.error && typed.ms === undefined && ownTab(name, input.session_id)) return goHere(name, input.session_id)
     answer(typed, say)
   } catch (error) { say(`${verb} ${name} failed, so nothing was ${verb === 'stop' ? 'stopped; it may still be running' : 'approved'}: ${error.message}`) }
+}
+// "go <name>" typed in the tab of that very session is an ordinary answer to it, so the model gets it. No
+// phone signed it: its one-time requests are withdrawn, never granted, and no guard lets a command run on it.
+const ownTab = (name, session) => typeof session === 'string' && sessionsNamed({ stateRoot, chatRoot, name }).some(row => row.session === session)
+function goHere(name, session) {
+  const open = grants.list().filter(ask => ask.kind === 'once' && ask.status === 'waiting' && ask.device === grants.device.id && ask.session === session)
+  for (const ask of open) grants.withdraw(ask.id, session)
+  const lines = open.map(ask => `- ${ask.id}: ${ask.action}${ask.commands.map(command => `\n    ${command}`).join('')}`)
+  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: [
+    `agent-chat: "go ${name}" was typed in this session's own tab. Read it as the answer to what you last asked here, and to nothing else.`,
+    ...(open.length ? [`Withdrawn from the approval page, so nobody has to answer on the phone:`, ...lines, 'If one of these is not what you last asked here, ask about it before you act.'] : ['No request of yours was open on the approval page.']),
+    'It is not a phone go: grant_status will not say verified, and a guard that wants its own marker still wants it.'].join('\n') } }))
 }
 function answer(typed, say) {
   const { verb, name } = typed

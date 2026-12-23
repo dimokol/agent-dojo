@@ -36,6 +36,26 @@ test('go <name> is blocked from the model and named in the reply; it approves no
   assert.equal(JSON.parse(fs.readFileSync(path.join(w.grants.dir, 'typed.json'), 'utf8')).name, 'lead')
   assert.match(reply(w.hook('GO lead')).reason, /1 request/)
 })
+test('go <name> in the session\'s own tab reaches it, and its requests leave the page without a go', async t => {
+  const w = await world(t)
+  await w.service.call('join_room', { room: 'r', agent: 'other', session: { id: 's2', runtime: 'manual' } })
+  const mine = await w.service.call('ask_go', { room: 'r', agent: 'lead', action: 'push it', commands: ['git push'], cwd: w.projectRoot })
+  const theirs = await w.service.call('ask_go', { room: 'r', agent: 'other', action: 'merge it' })
+  const say = (prompt, session) => reply(w.cli(['prompt'], { session_id: session, cwd: w.projectRoot, prompt }))
+  // Another tab: as before, nothing passes and nothing changes.
+  assert.equal(say('go lead', 'manual:s2').decision, 'block'); assert.equal(w.grants.status(mine.id, 'manual:s1').status, 'waiting')
+  const out = say('go lead', 'manual:s1')
+  assert.equal(out.decision, undefined); assert.equal(out.hookSpecificOutput.hookEventName, 'UserPromptSubmit')
+  const text = out.hookSpecificOutput.additionalContext
+  assert.ok(text.includes(mine.id) && text.includes('git push') && !text.includes(theirs.id), text)
+  const after = w.grants.status(mine.id, 'manual:s1'); assert.deepEqual([after.status, after.verified], ['withdrawn', false])
+  assert.equal(w.grants.status(theirs.id, 'manual:s2').status, 'waiting')
+  // The guards still hold: a typed go is not a phone go.
+  assert.equal(w.cli(['check', 'pushes'], { session_id: 'manual:s1', tool_use_id: 'u', cwd: w.projectRoot, tool_input: { command: 'git push' } }).status, 1)
+  assert.match(say('go lead', 'manual:s1').hookSpecificOutput.additionalContext, /No request of yours was open/)
+  // A standing go and a stop work as before, in this tab too.
+  assert.equal(say('go lead standing 3h', 'manual:s1').decision, 'block'); assert.equal(say('stop lead', 'manual:s1').decision, 'block')
+})
 test('ordinary prompts pass untouched', async t => {
   const w = await world(t)
   for (const p of ['go ahead', 'go nobody', 'go lead and push it', 'please go lead', 'fix "prompt":"go lead" in x', 'stop everything', 'go for it', 'x'.repeat(9000), 'γεια', 'go lead\nthen more']) {
