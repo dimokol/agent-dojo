@@ -225,6 +225,10 @@ export function createStore({ root: givenRoot, projectRoot, stateRoot = path.joi
     if (!member?.joined || member.session.id !== sessionId) throw new Error('session is not joined as this agent')
     return member
   }
+  const openMail = (state, room, member) => {
+    reclaimRetired(state, member.participant_id, member.session, now(), records)
+    return structuredClone(records(room).filter((record) => member.deliveries[record.id] && !['acked', 'received', 'handled'].includes(member.deliveries[record.id].status)).map((record) => ({ ...record, delivery: { ...member.deliveries[record.id] } })))
+  }
   const receiptRows = (state, room, agent) => {
     const rows = []
     for (const [roomId, rs] of Object.entries(state.rooms)) {
@@ -601,21 +605,26 @@ export function createStore({ root: givenRoot, projectRoot, stateRoot = path.joi
     memberReport({ room, isLive, isClosed }) { identifier(room, 'room'); const isUnopened = unopenedNow(); return transact(state => memberRows(state, room, now(), isLive, records, isClosed, isUnopened)) },
     unreadReport() { const isUnopened = unopenedNow(); return transact(state => unreadRows(state, now(), records, isUnopened)) },
     pending({ room, agent, sessionId, participantId }) {
-      return transact((state) => {
-        const member = requireMember(state, room, agent, sessionId, participantId)
-        reclaimRetired(state, member.participant_id, member.session, now(), records)
-        return structuredClone(records(room).filter((record) => member.deliveries[record.id] && !['acked', 'received', 'handled'].includes(member.deliveries[record.id].status)).map((record) => ({ ...record, delivery: { ...member.deliveries[record.id] } })))
-      })
+      return transact((state) => openMail(state, room, requireMember(state, room, agent, sessionId, participantId)))
+    },
+    // What a delivery pass needs, in one read of the state: every member of the room, and the open
+    // mail of the joined ones. A read per member made each pass cost the whole state 10 times over.
+    roomMail(room) {
+      identifier(room, 'room')
+      return transact(state => Object.values(state.rooms[room]?.members ?? {}).map(member => {
+        const inbox = member.joined ? openMail(state, room, member) : []
+        return { member: structuredClone(member), inbox }
+      }))
     },
     ack({ room, agent, sessionId, participantId, message_ids }) {
       return this.updateDelivery({ room, agent, sessionId, participantId, message_ids, status: 'acked' })
     },
-    // explain: return { ids, held } so an empty claim says why ('budget' or 'not_read_since_last_ring').
+    // explain: return { ids, held, claim_id } so an empty claim says why ('budget' or 'not_read_since_last_ring').
     claim({ room, agent, sessionId, participantId, message_ids, explain = false }) {
       if (!Array.isArray(message_ids) || !message_ids.length || message_ids.some((id) => typeof id !== 'string')) throw new Error('message_ids required')
       return transact((state) => {
         const member = requireMember(state, room, agent, sessionId, participantId)
-        const claimed = [], held = reason => explain ? { ids: claimed, held: reason } : claimed
+        const claimed = [], claim_id = crypto.randomUUID(), held = reason => explain ? { ids: claimed, held: reason, claim_id } : claimed
         const ring_at = now()
         member.ring_times = (member.ring_times ?? []).filter(time => time > ring_at - 600_000)
         state.ring_times = (state.ring_times ?? []).filter(time => time > ring_at - 600_000)
@@ -624,7 +633,6 @@ export function createStore({ root: givenRoot, projectRoot, stateRoot = path.joi
         // An inbox result may be its last call, so delivered cannot block new mail.
         if (Object.values(member.deliveries).some(receipt => ['dispatching', 'notified'].includes(receipt.status) &&
             !(ring_at - (receipt.ring_at ?? Date.parse(receipt.updated)) >= staleRingMs))) return held('not_read_since_last_ring')
-        const claim_id = crypto.randomUUID()
         const byId = indexed(room)
         for (const id of new Set(message_ids)) {
           const receipt = member.deliveries[id]
