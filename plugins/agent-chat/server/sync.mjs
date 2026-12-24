@@ -353,9 +353,23 @@ export function createSync({ stateRoot, chatRoot, now = Date.now, retryMs = 30_0
   // so the cursor stays put and the next drain brings it again.
   const apply = events => {
     let complete = true
+    // Member rows in a row are stored together, per project, before the next event of another kind.
+    const members = new Map()
+    const storeMembers = () => {
+      for (const [store, rows] of members) {
+        members.delete(store)
+        try { store.setRemoteMembers(rows) }
+        catch (error) {
+          audit(`${rows.length} member rows not applied: ${String(error.message).slice(0, 200)}`)
+          if (error.errcode === 5) complete = false   // a busy state lock passes; the same rows come again
+        }
+      }
+      return complete
+    }
     for (const event of events ?? []) {
       const store = storeFor(event.project)
       if (!store && event.type !== 'direct' && event.type !== 'go') continue
+      if (event.type !== 'member' && !storeMembers()) break
       try {
         if (event.type === 'go') receiveGo(event)
         else if (event.type === 'direct') {
@@ -365,7 +379,10 @@ export function createSync({ stateRoot, chatRoot, now = Date.now, retryMs = 30_0
         } else if (event.type === 'member') {
           const keyOf = `${event.project}\0${event.room}\0${event.alias.toLowerCase()}`
           if (event.device === device.id) { if (event.released) mine.delete(keyOf); else mine.set(keyOf, event) }
-          else if (store.sharedRoom(event.room)) store.setRemoteMember(event.room, { ...event, device_name: devices[event.device]?.name ?? event.device })
+          else if (store.sharedRoom(event.room)) {
+            if (!members.has(store)) members.set(store, [])
+            members.get(store).push({ ...event, device_name: devices[event.device]?.name ?? event.device })
+          }
         } else if (event.type === 'message' && event.device !== device.id && store.sharedRoom(event.room) && !store.hasMessage(event.room, event.envelope?.id)) {
           store.importRemote(event.room, { ...event, localDevice: device.id })
         }
@@ -374,7 +391,7 @@ export function createSync({ stateRoot, chatRoot, now = Date.now, retryMs = 30_0
         if ((event.type === 'message' || event.type === 'direct' || (event.type === 'go' && error.errcode === 5)) && error.code !== 'CHAT_REMOTE_INVALID') { complete = false; break }
       }
     }
-    return complete
+    return storeMembers()
   }
 
   const drain = async () => {
