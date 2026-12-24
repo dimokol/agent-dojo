@@ -280,5 +280,8 @@ usage "$LIM" /u/.claude-2; usage '{}' /u/.claude-work
 has "limits saved per account" '"profile":".claude-2","seven_day":{"used_percentage":91.5,"resets_at":1},"five_hour":null,"at":"' "$(cat "$WORK/u/usage-.claude-2.json" 2>/dev/null)"
 [ ! -e "$WORK/u/usage-.claude-work.json" ] && ok "no limits, no file" || bad "no limits, no file" "written"
 
+echo "== status segment"
+if node "$HERE/statusline-status.mjs"; then ok "status segment"; else bad "status segment" "see above"; fi
+
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]
