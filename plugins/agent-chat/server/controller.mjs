@@ -26,8 +26,10 @@ export function createController({ store, adapters, dispatchTimeoutMs = 20_000, 
       // Only an already registered logical Codex session can be rearmed. This
       // also repairs records closed by an older MCP-process liveness check on
       // an ordinary later post, without an MCP reconnect or model rejoin.
-      if (adapters.alive) for (const member of store.memberships()) {
-        if (member.room !== room || skip(member) || member.joined || member.left_reason !== 'session_closed' || member.session.runtime !== 'codex' || !Object.values(member.deliveries).some(receipt=>receipt.status==='pending')) continue
+      let mail = store.roomMail(room), checked = false
+      if (adapters.alive) for (const { member } of mail) {
+        if (skip(member) || member.joined || member.left_reason !== 'session_closed' || member.session.runtime !== 'codex' || !Object.values(member.deliveries).some(receipt=>receipt.status==='pending')) continue
+        checked = true
         try {
           if (await adapters.alive(member.session, store.projectRoot)) {
             const { serverPid, serverStart, ...session } = member.session
@@ -35,22 +37,22 @@ export function createController({ store, adapters, dispatchTimeoutMs = 20_000, 
           }
         } catch { /* Unknown presence retains mail without granting a new owner. */ }
       }
-      await Promise.all(store.members({ room }).filter(member => !skip(member)).map(async member => {
+      // The presence checks above took time; without one, what was read is still current.
+      if (checked) mail = store.roomMail(room)
+      await Promise.all(mail.filter(({ member }) => member.joined && !skip(member)).map(async ({ member, inbox }) => {
         const identity = { room, agent: member.agent, sessionId: member.session.id, participantId:member.participant_id }
-        const inbox = store.pending(identity)
         const pending = inbox.filter(message => message.delivery.status === 'pending' && wakes(message))
         // FYI mail never rings; the next real ring counts it, by ID only.
         const quiet = inbox.filter(message => !wakes(message) && readState(message.delivery.status) === 'unread')
         const fyi = quiet.length ? { fyi: { count: quiet.length, message_ids: quiet.slice(0, 50).map(message => message.id) } } : {}
         // One doorbell directs the receiver to the entire durable inbox.
         if (!pending.length) return
-        const { ids, held } = store.claim({ ...identity, message_ids: pending.map(message => message.id), explain: true })
+        const { ids, held, claim_id: claimId } = store.claim({ ...identity, message_ids: pending.map(message => message.id), explain: true })
         if (!ids.length) {
           const reason = held ?? 'unavailable'
           results.push({ agent: member.agent, state: 'held', reason, detail: heldDetail[reason] })
           return
         }
-        const claimId = store.assertMember(room, member.agent, member.session.id,member.participant_id).deliveries[ids[0]].claim_id
         let outcome, timer
         const cancellation = new AbortController()
         try {

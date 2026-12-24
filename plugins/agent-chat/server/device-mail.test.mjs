@@ -657,6 +657,31 @@ test('reach: a bare name in a shared room goes to its one live holder elsewhere'
   assert.ok(!pc.desk.store.history({ room: 'drive' }).some(row => row.message === 'bare name' && row.to === 'Guard'), 'not held in the shared room')
 })
 
+// 2026-12-23: MailGuardMerge (Mac, project agent-chats) wrote to chat-reach (PC) and closed. The
+// answer by bare name from the shared room was held here, where MailGuardMerge would never look.
+test('reach: from a shared room, a closed name that wrote to the sender gets its answer; a stranger\'s post waits and says where the name closed', { timeout: 30_000 }, async t => {
+  const { devices: { mac, pc } } = await world(t)
+  await pc.desk.service.call('create_room', { room: 'drive', title: 'Drive', shared: true })
+  await join(pc.desk, 'Reacher', 'drive'); await join(pc.desk, 'Stranger', 'drive')
+  const agents = mac.addProject('agents')
+  await join(agents, 'Guard', 'dev')
+  await until(() => pc.sync.directory('Guard').some(row => row.joined) && mac.sync.directory('Reacher').some(row => row.joined) && pc.desk.store.sharedRoom('drive'), 'Guard and Reacher listed')
+  await agents.service.call('post', { room: 'dev', from: 'Guard', to: 'Reacher', message: 'say ok' })
+  await until(() => pc.desk.store.history({ room: 'drive' }).some(row => row.message === 'say ok'), 'the question filed')
+  await agents.service.call('leave_room', { room: 'dev', agent: 'Guard' })
+  await until(() => pc.sync.directory('Guard').some(row => !row.joined), 'Guard closed')
+
+  const sent = await pc.desk.service.call('post', { room: 'drive', from: 'Reacher', to: 'Guard', message: 'ok' })
+  assert.equal(sent.device, 'mac'); assert.equal(sent.project, 'agents')
+  assert.equal(sent.delivery[0].state, 'held'); assert.equal(sent.delivery[0].reason, 'closed')
+  await until(() => agents.store.history({ room: 'dev' }).some(row => row.message === 'ok'), 'filed with Guard on the mac')
+  assert.ok(!pc.desk.store.history({ room: 'drive' }).some(row => row.message === 'ok' && row.to === 'Guard'), 'not held in the shared room')
+
+  const stranger = await pc.desk.service.call('post', { room: 'drive', from: 'Stranger', to: 'Guard', message: 'start' })
+  assert.equal(stranger.device, undefined); assert.equal(stranger.delivery[0].reason, 'not_yet_in_project')
+  assert.match(stranger.delivery[0].detail, /A session of that name closed on mac \(project agents\); pass project to send it there instead\./)
+})
+
 test('reach: a live holder on the other device beats a closed namesake in another project there', { timeout: 30_000 }, async t => {
   const { devices: { mac, pc } } = await world(t)
   await join(mac.tools, 'Asker', 'dev')

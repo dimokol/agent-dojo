@@ -499,6 +499,60 @@ function sample(cfg) {
   })
 }
 
+// ---------- session status ----------
+// "status": what the session needs. Claude Code's own session marker
+// (<config dir>/sessions/<pid>.json) says whether it's running or asking, and
+// ~/.claude-shared/session-attention/<id>.json (written by the claude-notifications extension)
+// says how the last turn ended.
+// <dir>/said/<id> is optional: a MessageDisplay hook can write the status a reply ends with there
+// ("needs you", "waiting on <what>", "done"), so it shows before the turn closes. It's used until
+// the state file is newer.
+const ATTENTION_DIR = process.env.SHARED_STATUSLINE_ATTENTION_DIR || path.join(HOME, '.claude-shared', 'session-attention')
+const STATUS_COLORS = { 'needs-you': 214, working: 75, waiting: 246, done: 114 }
+const markerPids = new Map() // session id -> pid
+const readJson = f => { try { return JSON.parse(fs.readFileSync(f, 'utf8')) } catch { return null } }
+function sessionMarker(id, configDir) {
+  const dir = path.join(configDir || path.join(HOME, '.claude'), 'sessions')
+  const known = markerPids.has(id) ? readJson(path.join(dir, `${markerPids.get(id)}.json`)) : null
+  if (known?.sessionId === id) return known
+  let names = []
+  try { names = fs.readdirSync(dir).filter(n => /^\d+\.json$/.test(n)) } catch {}
+  // A resumed session can leave its old process's marker behind: the newest one counts.
+  const found = names.map(n => readJson(path.join(dir, n))).filter(m => m?.sessionId === id)
+    .sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0))[0]
+  if (markerPids.size > 200) markerPids.clear()
+  if (found) markerPids.set(id, found.pid)
+  return found || null
+}
+export function sessionStatus(id, configDir = '', dirs = { attention: ATTENTION_DIR, said: path.join(DIR, 'said') }) {
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(id || '')) return null
+  const file = readJson(path.join(dirs.attention, `${id}.json`))
+  const marker = sessionMarker(id, configDir)
+  if (!file && !marker) return null
+  const needsYou = { state: 'needs-you', text: '\u26a0 needs you' }
+  // Without a stated status, detail is a task's name: "waiting: Watch CI".
+  const waiting = (what, on = true) => {
+    const t = String(what || '').replace(/\s+/g, ' ').trim()
+    return { state: 'waiting', text: t ? `waiting${on || /^reply from /.test(t) ? ' on' : ':'} ${t.length > 40 ? t.slice(0, 39) + '\u2026' : t}` : 'waiting' }
+  }
+  if (marker?.status === 'waiting' || file?.openAsk) return needsYou
+  let said = ''
+  try {
+    const f = path.join(dirs.said, id)
+    if (fs.statSync(f).mtimeMs > (Date.parse(file?.updatedAt) || 0)) said = fs.readFileSync(f, 'utf8').trim()
+  } catch {}
+  if (said === 'needs you') return needsYou
+  if (said === 'done') return { state: 'done', text: 'done' }
+  if (said.startsWith('waiting on ')) return waiting(said.slice(11))
+  if (marker?.status === 'busy' || file?.state === 'working') return { state: 'working', text: 'working' }
+  // Resumed since: its own background tasks died with the old process.
+  if (marker && file?.state === 'waiting' && file.reason === 'background' && file.claudePid !== marker.pid) return needsYou
+  if (file?.state === 'waiting') return waiting(file.detail, file.declares === true)
+  if (file?.state === 'done') return { state: 'done', text: 'done' }
+  if (file?.state === 'needs-you') return needsYou
+  return null // a new session that hasn't been asked anything
+}
+
 // ---------- render ----------
 async function segment(type, input, ctx) {
   const rl = input.rate_limits || {}
@@ -589,6 +643,7 @@ export async function render(input, configDir = '', env = requestEnv('', configD
       }
       if (spec.type === 'text') { if (spec.text) parts.push(paint(spec.color ?? null, spec.text)); continue }
       if (spec.type === 'account') { const a = accountText(spec, configDir); parts.push(paint(a.warn ? spec.warnColor ?? 'yellow' : spec.color ?? accountColor(configDir), a.text)); continue }
+      if (spec.type === 'status') { const st = sessionStatus(input.session_id, configDir); if (st) parts.push(paint(spec.colors?.[st.state] ?? STATUS_COLORS[st.state], st.text)); continue }
       const text = (await segment(spec.type, input, ctx)) || spec.fallback
       if (text) parts.push(paint(spec.color ?? cfg.colors?.[spec.type] ?? DEFAULT_COLORS[spec.type] ?? null, text))
     }
