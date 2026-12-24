@@ -24,6 +24,7 @@ import { clearRing, defaultWakeDir, sweepWakeFiles, wakeMode } from './wake-ring
 import { syncFor } from './sync.mjs'
 import { grantsFor, sessionOf } from './grants-local.mjs'
 import { roomElsewhere, nameElsewhere, projectRootOf, projects as projectsHere } from './other-projects.mjs'
+import { joinRoomWatch } from './room-watch.mjs'
 import { readHandoffs, handoffChain, handoffRefusal, clearHandoffs } from './handoffs.mjs'
 export { projectRoot } from './project-scope.mjs'
 const { createStore, defaultChatRoot } = await import('./store.mjs')
@@ -36,9 +37,13 @@ const { identifier, unsafeFolderLine } = await import('./store-files.mjs')
 // A tab's own settings win; a shared daemon's environment is the fallback. Hook mode is a version
 // setting too: it turns the check off (claude-versions.mjs).
 const versionEnv = env => env.AGENT_CHAT_VERSION_CHECK !== undefined || env.AGENT_CHAT_WAKE !== undefined ? env : process.env
+// Reasons a ring was held that a moment later may no longer hold: worth one more try by another tab.
+const PASSING_HOLDS = new Set(['busy', 'deadline', 'presence_unknown', 'check_unavailable', 'socket_unavailable', 'unavailable'])
 export const ownProcess = () => ({ pid: process.pid, ppid: process.ppid, cwd: process.cwd() })
 export function createService({ store, sync = null, proc = ownProcess(), adapters = createAdapters(), env = process.env, inferSession=inferNativeSession, resolveConversation=resolveClaudeConversation, lifecycleStart=resolveClaudeLifecycleStart, isLive=isProcessLive,
   observeLifecycle=observeClaudeLifecycle, currentConversation=currentClaudeConversation, reconcileEveryMs=10_000,
+  // Services with the same key ring rooms for each other (room-watch.mjs); without one it stands alone.
+  watchKey,
   // With the check off every version passes, so the version is never looked up: for a prerelease
   // tab that lookup throws, which would show a wakeable tab as not wakeable.
   claudeVerified = session => versionCheckOff(versionEnv(env)) || isVerifiedVersion(sessionClaudeVersion(session), { stateRoot: store.stateRoot, env: versionEnv(env) }),
@@ -671,41 +676,16 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
     scheduleRoom(bound.room)
     return raw.filter(record => !shown.has(record.id))
   }
-  const scheduled = new Set()
-  const dirty = new Set()
-  // Replicas observe canonical appends, including posts made through other replicas.
-  // There is no interval, no quiet-time log scan, and no inference on an idle room.
-  function scheduleRoom(changedRoom) {
-    if (closed) return
-    if (scheduled.has(changedRoom)) { dirty.add(changedRoom); return }
-    scheduled.add(changedRoom)
-    setImmediate(async () => {
-      try {
-        do { dirty.delete(changedRoom); reconcile(); await controller.dispatch(changedRoom) } while (dirty.has(changedRoom) && !closed)
-      } catch { /* Durable inbox remains readable. */ }
-      finally { scheduled.delete(changedRoom) }
-    })
-  }
-  // A project without a folder yet has no room to watch; the first call that creates one arms it.
-  let deliveryWatcher
-  const watchRooms = () => {
-    if (deliveryWatcher || closed || !store.materialized) return
-    deliveryWatcher = fs.watch(store.roomsDir, { recursive: true }, (_event, filename) => {
-      if (filename && path.basename(String(filename)) === 'chat.jsonl') scheduleRoom(String(filename).split(path.sep)[0])
-    })
-    deliveryWatcher.on('error', () => { /* Explicit post/join dispatch remains available. */ })
-  }
-  watchRooms()
-  let versionWatcher
-  if(env.AGENT_CHAT_VERIFY_CHILD!=='1') {
-    try {
-      const directory=path.join(store.stateRoot,'verification')
-      fs.mkdirSync(directory,{recursive:true,mode:0o700})
-      versionWatcher=fs.watch(directory,()=>{
-        try {for(const member of store.memberships())if(member.joined&&member.session.runtime==='claude')scheduleRoom(member.room)}catch{}
-      })
-      versionWatcher.on('error',()=>{})
-    }catch{}
+  // Replicas observe canonical appends, including posts made through other replicas. In the shared
+  // daemon one tab does it for all of them (room-watch.mjs).
+  const passingHold = results => results.some(row => row.state === 'held' && PASSING_HOLDS.has(row.reason))
+  const roomWatch = joinRoomWatch(watchKey, { store, versions: env.AGENT_CHAT_VERIFY_CHILD !== '1',
+    async pass(room) { reconcile(); return passingHold(await controller.dispatch(room)) } })
+  function scheduleRoom(changedRoom) { if (!closed) roomWatch.schedule(changedRoom) }
+  const ringRoom = async room => {
+    const results = await controller.dispatch(room)
+    if (!closed && passingHold(results)) roomWatch.retry(room)
+    return results
   }
   setImmediate(async () => {
     if (closed) return
@@ -885,7 +865,7 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
     cancel(id) { waits.get(id)?.() },
     close() {
       if (closed) return
-      closed = true; deliveryWatcher?.close(); versionWatcher?.close(); for (const cancel of waits.values()) cancel()
+      closed = true; roomWatch.leave(); for (const cancel of waits.values()) cancel()
       // Codex membership belongs to its native thread. The MCP transport can
       // restart while the thread remains resumable; native lookup owns absence.
       if (nativeSession?.runtime === 'codex') return
@@ -917,7 +897,7 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
     },
     async call(name, args = {}, requestId, meta, arrivedAt = performance.now()) {
       if (closed) throw new Error('MCP connection is closed')
-      try { return await handle(name, args, requestId, meta, arrivedAt) } finally { watchRooms() }
+      try { return await handle(name, args, requestId, meta, arrivedAt) } finally { if (!closed) roomWatch.watch() }
     },
   }
   async function handle(name, args, requestId, meta, arrivedAt) {
@@ -967,7 +947,7 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
           try { clearHandoffs(store.stateRoot, store.project, [member.agent]) } catch {}
           const hold = await holdSharedName(args.room, member)
           currentSync()?.nudge?.()
-          const delivery = await controller.dispatch(args.room)
+          const delivery = await ringRoom(args.room)
           return { room: args.room, agent: member.agent, ...naming, participant_id:member.participant_id, owner_since:member.owner_since, after_cursor: member.after_cursor, delivery: deliveryView(delivery),
             ...(hold === 'pending' ? { hub_note: pendingNote(args.room, member.agent) } : {}), ...newRoomNote(args.room, existed) }
         }
@@ -1024,7 +1004,7 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
           // The post is stored by now, so a failed dispatch must not read as a failed post.
           let delivery
           try {
-            delivery = deliveryView(await controller.dispatch(args.room))
+            delivery = deliveryView(await ringRoom(args.room))
             // Direct mail to a name not joined here rings nobody; say so instead of an empty list.
             const to = args.to ?? 'all'
             // A renamed session's reserved old name routes to it under its current name.
@@ -1062,7 +1042,7 @@ export function createService({ store, sync = null, proc = ownProcess(), adapter
         case 'ack': {
           await ensureJoined(args.room, args.agent)
           const result = args.handled ? store.updateDelivery({ ...identity(args.room, args.agent), message_ids: args.message_ids, status: 'handled' }) : store.ack({ ...identity(args.room, args.agent), message_ids: args.message_ids })
-          await controller.dispatch(args.room)
+          await ringRoom(args.room)
           return publicRows(result)
         }
         case 'delivery_status':
@@ -1222,7 +1202,10 @@ export async function openConnection({ env = process.env, proc = ownProcess(), s
   // Without a pairing there is no engine and nothing leaves the machine.
   // The service looks again on its next shared-room call, so a later pairing needs no reconnect.
   const sync = withSync ? () => { try { return syncFor({ stateRoot: store.stateRoot, chatRoot: root }) } catch { return null } } : null
-  return { store, service: createService({ store, sync, env, proc, adapters }) }
+  // Everything a tab's own settings change about ringing is in the key, so a tab never rings with
+  // the settings of a tab that differs.
+  const watchKey = JSON.stringify([store.statePath, store.root, wakeMode(env), defaultWakeDir(env), versionCheckOff(versionEnv(env)), env.AGENT_CHAT_VERIFY_CHILD === '1', unopenedDir, requestsDir])
+  return { store, service: createService({ store, sync, env, proc, adapters, watchKey }) }
 }
 export const openDaemonConnection = options => openConnection({ ...options, scopeOf: sharedProjectRoot, withSync: true, checkFolders: windowsFolderPrivateAsync })
 // git didn't say which project the tab is in, in time (a busy machine): the next call tries again.
