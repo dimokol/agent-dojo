@@ -266,6 +266,19 @@ export function adoptClosedNameAsRename(state,session,name,now,records) {
 }
 
 const settled = receipt => ['acked','received','handled'].includes(receipt?.status)
+// A log only grows in place, so its messages by ID are kept with it and extended.
+const logIndexes=new WeakMap()
+const messageIndex=log=>{
+  let index=logIndexes.get(log)
+  if(!index)logIndexes.set(log,index={size:0,byId:new Map()})
+  for(;index.size<log.length;index.size++)index.byId.set(log[index.size].id,index.size)
+  return index.byId
+}
+const openMessages=(row,log)=>{
+  const byId=messageIndex(log)
+  return Object.entries(row.deliveries).filter(([messageId,receipt])=>!settled(receipt)&&byId.has(messageId))
+    .map(([messageId])=>byId.get(messageId)).sort((a,b)=>a-b).map(at=>log[at])
+}
 // Before 2.0.3 a takeover left delivered mail on the retired row of the old owner, where nobody
 // could read it. The name's current owner takes it when it joins or reads, the same way adoption
 // moves it now. `session` fills a placeholder row in a room where the owner has none.
@@ -280,9 +293,10 @@ export function reclaimRetired(state,id,session,now,records) {
     if(!retired.length)continue
     let log
     try{log=records(room)}catch{continue}
-    for(const row of retired)for(const message of log) {
-      const receipt=row.deliveries[message.id]
-      if(!receipt||settled(receipt)||message.to.toLowerCase()!==name.toLowerCase()||isDismissed(rs,message,row.participant_id))continue
+    // Only the row's open receipts are looked up: a retired row can keep open broadcasts for good,
+    // and going through the whole log for each such row made every delivery pass pay for it.
+    for(const row of retired)for(const message of openMessages(row,log)) {
+      if(message.to.toLowerCase()!==name.toLowerCase()||isDismissed(rs,message,row.participant_id))continue
       const owner=rowFor(state,rs,id,session,log)
       if(!owner)break
       moveReceipt(rs,message,row,owner,row.participant_id,id,now)
