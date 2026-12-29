@@ -8,7 +8,10 @@ Read-only. Works on any OS with Python 3.8+, no packages needed.
   report.py diff OLD NEW [--depth D] [--top N] [--narrow-old SUB]  what grew and shrank between two scans
   report.py prefixes SNAP [--min BYTES]      every folder in the snapshot with its total, for lookups
   report.py unreadable SNAP                  paths the scan could not read, with their error counts
+  report.py trend SNAP... [--top N] [--cols N]  folder sizes side by side across snapshots, and what grew most
   report.py convert [--header H] < AGG       turn `dua -f bytes aggregate -d N` output into SNAP format
+      [--depth D] [--sizes FILE] [--min B]   cut the snapshot at depth D; write every folder dua listed, however
+                                             deep, that holds B bytes or more to FILE as "bytes<TAB>path"
 
 SNAP is in `dua stacks` format: one line per entry, the path relative to the
 scanned root with ';' between segments, then a space and the size in bytes. Lines
@@ -240,14 +243,16 @@ def cmd_unreadable(a):
 AGG = re.compile(r'^\s*(\d+) b (.*?)(?:  <(\d+) IO Errors?>)?$')
 
 
-def convert(lines, header=''):
+def convert(lines, header='', depth=0, sizes=None, floor=0):
     """`dua -f bytes aggregate --no-total -d N` lines -> snapshot lines.
 
     dua prints a pre-order tree, two spaces of indent per level after 'b '. Leaves
     carry their subtree, so they sum to the total like `dua stacks`. dua counts IO
-    errors up the tree; a folder's own share is its count minus its children's."""
+    errors up the tree; a folder's own share is its count minus its children's.
+    With depth, deeper lines only feed `sizes`: a dua line already carries its subtree."""
     out, bad, errs = [], [], 0
     open_ = []  # [level, path, size, errors, children's errors, has children]
+    names = []  # the current path at any depth, for sizes
 
     def close(node):
         level, p, size, n, kid_n, kids = node
@@ -261,6 +266,16 @@ def convert(lines, header=''):
             continue
         rest = m.group(2)
         level = (len(rest) - len(rest.lstrip(' '))) // 2
+        if depth and names:
+            # A name that starts with spaces looks deeper than it is: a child sits one level down at most.
+            level = min(level, len(names))
+        if sizes:
+            del names[level:]
+            names.append(rest[2 * level:])
+            if int(m.group(1)) >= floor:
+                sizes.write(f'{m.group(1)}\t{"/".join(names)}\n')
+        if depth and level >= depth:
+            continue
         while open_ and open_[-1][0] >= level:
             close(open_.pop())
         n = int(m.group(3) or 0)
@@ -278,8 +293,77 @@ def convert(lines, header=''):
 
 
 def cmd_convert(a):
-    for line in convert(sys.stdin, a.header or ''):
+    sizes = open(a.sizes, 'w', encoding='utf-8', errors='surrogateescape') if a.sizes else None
+    for line in convert(sys.stdin, a.header or '', a.depth, sizes, a.min):
         print(line)
+    if sizes:
+        sizes.close()
+
+
+def cmd_trend(a):
+    """One column per day (its newest snapshot), the oldest and the newest always in."""
+    days = {}
+    for path in a.snaps:
+        m = meta(path)
+        if re.match(r'\d{4}-\d\d-\d\d-\d{6}', m.get('when', '')):
+            days.setdefault((m.get('root'), m.get('flags')), {})
+            d = days[(m.get('root'), m.get('flags'))]
+            if m['when'] > d.get(m['when'][:10], ('',))[0]:
+                d[m['when'][:10]] = (m['when'], path)
+    # Only snapshots made the same way as the newest one compare.
+    best = max(days.values(), key=lambda d: max(v[0] for v in d.values()), default={})
+    cols = [best[k] for k in sorted(best)]
+    if len(cols) < 2:
+        print('(the trend needs snapshots from two different days)')
+        return
+    if len(cols) > a.cols:
+        n = len(cols) - 1
+        cols = [cols[round(i * n / (a.cols - 1))] for i in range(a.cols)]
+    aggs = []
+    for _, path in cols:
+        leaves = load(path)
+        agg = defaultdict(int)
+        for p, s in leaves.items():
+            for i in range(0, len(p) + 1):
+                agg[p[:i]] += s
+        aggs.append(agg)
+    old, new = aggs[0], aggs[-1]
+    kids = defaultdict(set)
+    for agg in (old, new):
+        for p in agg:
+            if p:
+                kids[p[:-1]].add(p)
+
+    def grew(p):
+        return new.get(p, 0) - old.get(p, 0)
+
+    def cause(p):
+        """The deepest folder that explains most of the growth, or of the size when nothing grew."""
+        val = grew if grew(p) > 5e8 else (lambda q: new.get(q, 0))
+        q = p
+        while kids[q]:
+            top = max(kids[q], key=val)
+            if val(top) < 0.6 * val(p):
+                break
+            q = top
+        return q[len(p):]
+    areas = [p for p in set(old) | set(new) if len(p) == 2]
+    big = sorted(areas, key=lambda p: -new.get(p, 0))[:a.top]
+    up = [p for p in sorted(areas, key=lambda p: -grew(p))[:a.top // 2] if grew(p) >= 1e9 and p not in big]
+    mon = 'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split()
+    rows = [(()), *big, *up]
+    names = {p: '/'.join(p) or 'home folder, all' for p in rows}
+    w = max(len(n) for n in names.values())
+    print(f'{"GB":<{w}}  ' + '  '.join(f'{int(c[0][8:10])} {mon[int(c[0][5:7]) - 1]}'.rjust(6) for c in cols))
+    for p in rows:
+        v = [agg.get(p, 0) for agg in aggs]
+        note = ''
+        if p:
+            c = '/'.join(cause(p))
+            if grew(p) >= 1e9:
+                steady = all(y >= x for x, y in zip(v, v[1:])) and len(v) > 2
+                note = f'{"keeps growing, " if steady else ""}+{grew(p) / 1e9:.1f}' + (f', mostly {c}' if c else '')
+        print(f'{names[p]:<{w}}  ' + '  '.join(f'{x / 1e9:6.1f}' for x in v) + (f'  {note}' if note else ''))
 
 
 def build_tree(leaves, total):
@@ -425,7 +509,11 @@ def main():
     x.set_defaults(fn=cmd_prefixes)
     u = sp.add_parser('unreadable'); u.add_argument('snap'); u.set_defaults(fn=cmd_unreadable)
     c = sp.add_parser('convert'); c.add_argument('--header', help='key=value pairs for the #disk-map line')
+    c.add_argument('--depth', type=int, default=0); c.add_argument('--sizes'); c.add_argument('--min', type=int, default=0)
     c.set_defaults(fn=cmd_convert)
+    t = sp.add_parser('trend'); t.add_argument('snaps', nargs='+')
+    t.add_argument('--top', type=int, default=8); t.add_argument('--cols', type=int, default=5)
+    t.set_defaults(fn=cmd_trend)
     a = ap.parse_args()
     a.fn(a)
 

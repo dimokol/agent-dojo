@@ -3,7 +3,9 @@
 # snapshots (~/.local/state/storage-reclaim: the newest 3, then one a week, none past 45 days)
 # and, on the first run, the keep-lists copied from the templates (~/.config/storage-reclaim).
 #
-# Usage: zsh scan.sh   (about a minute; without dua, sizes come from du and take longer)
+# Usage: zsh scan.sh [--full]   (without dua, sizes come from du and take much longer)
+#   --full also looks for duplicate git packs and old Homebrew versions, and prints a STORAGE
+#   ANALYSIS block under the table. It looks inside Claude chats only when chat_image_days is set.
 #
 # Prints QUICK WINS first (the table to act on and the rec set), then the details,
 # then the exact command behind each ID.
@@ -13,22 +15,27 @@
 #   worktree_suffix  CLAUDE_PLUGIN_OPTION_WORKTREE_SUFFIX  STORAGE_RECLAIM_WORKTREE_SUFFIX  empty: skip
 #   project_roots    CLAUDE_PLUGIN_OPTION_PROJECT_ROOTS    STORAGE_RECLAIM_PROJECT_ROOTS    colon-separated
 #   idle_days        CLAUDE_PLUGIN_OPTION_IDLE_DAYS        STORAGE_RECLAIM_IDLE_DAYS        7
+#   chat_image_days  CLAUDE_PLUGIN_OPTION_CHAT_IMAGE_DAYS  STORAGE_RECLAIM_CHAT_IMAGE_DAYS  0: never open a chat
 # STORAGE_RECLAIM_MIN_MB (default 200) and STORAGE_RECLAIM_ROWS (default 10) shape the table.
 # STORAGE_RECLAIM_LOOK_MB (default 1000): content folders under the project roots listed in NEEDS A LOOK.
 # STORAGE_RECLAIM_MAP_MIN_FREE_MB (default 500): below this much free space the map is skipped.
+# STORAGE_RECLAIM_OUTSIDE=0 skips the walks outside the home folder (the tests use it).
 
 emulate -L zsh
 setopt null_glob extended_glob
 export GIT_OPTIONAL_LOCKS=0   # git status would otherwise rewrite each index it reads
 
 t0=$SECONDS
+full=0
+case $1 in --full) full=1 ;; '') ;; *) print -u2 "usage: zsh scan.sh [--full]"; exit 2 ;; esac
 
 LOCK_DIR=${CLAUDE_PLUGIN_OPTION_LOCK_DIR:-${STORAGE_RECLAIM_LOCK_DIR:-}}
 WT_SUFFIX=${CLAUDE_PLUGIN_OPTION_WORKTREE_SUFFIX:-${STORAGE_RECLAIM_WORKTREE_SUFFIX:-}}
 roots_cfg=${CLAUDE_PLUGIN_OPTION_PROJECT_ROOTS:-${STORAGE_RECLAIM_PROJECT_ROOTS:-}}
 IDLE=${CLAUDE_PLUGIN_OPTION_IDLE_DAYS:-${STORAGE_RECLAIM_IDLE_DAYS:-7}}
+CHATDAYS=${CLAUDE_PLUGIN_OPTION_CHAT_IMAGE_DAYS:-${STORAGE_RECLAIM_CHAT_IMAGE_DAYS:-0}}
 MIN=$(( ${STORAGE_RECLAIM_MIN_MB:-200} * 1000000 ))
-ROWS=${STORAGE_RECLAIM_ROWS:-10}
+ROWS=${STORAGE_RECLAIM_ROWS:-$(( full ? 15 : 10 ))}
 LOOKMIN=$(( ${STORAGE_RECLAIM_LOOK_MB:-1000} * 1000000 ))
 MAPFREE=$(( ${STORAGE_RECLAIM_MAP_MIN_FREE_MB:-500} * 1000000 ))
 # Unexpanded plugin placeholders mean unset.
@@ -37,6 +44,7 @@ MAPFREE=$(( ${STORAGE_RECLAIM_MAP_MIN_FREE_MB:-500} * 1000000 ))
 [[ $roots_cfg == *'${'* ]] && roots_cfg=
 [[ $IDLE == <-> ]] || IDLE=7
 (( IDLE >= 1 )) || IDLE=1
+[[ $CHATDAYS == <-> ]] || CHATDAYS=0
 
 typeset -a ROOTS
 if [[ -n $roots_cfg ]]; then
@@ -57,8 +65,11 @@ for f in never-touch.txt decisions.tsv apps.tsv; do [[ -e $conf/$f ]] || cp "$sk
 
 command -v lsof >/dev/null || { print -u2 "lsof is missing; without it nothing can be checked for use, so the scan stops."; exit 1; }
 
-cands=$(mktemp); held=$(mktemp); body=$(mktemp); acts=$(mktemp); db=$(mktemp)
-trap 'rm -f "$cands" "$held" "$body" "$acts" "$db"' EXIT   # command lines can hold tokens; never keep them
+work=$(mktemp -d) && [[ -n $work && -d $work ]] || { print -u2 "no temp folder"; exit 1; }
+cands=$work/cands held=$work/held body=$work/body acts=$work/acts db=$work/db ana=$work/ana
+: > "$cands" > "$held" > "$acts" > "$ana"
+typeset -a BG
+trap '(( $#BG )) && kill $BG 2>/dev/null; rm -rf -- "${work:?}"' EXIT   # command lines can hold tokens; never keep them
 
 now=$(date +%s)
 today=$(date +%Y-%m-%d)
@@ -66,11 +77,15 @@ h()     { printf '\n=== %s ===\n' "$1"; }
 tilde() { print -r -- "${1/#$HOME/~}"; }
 n_of()  { (( $1 == 1 )) && print -r -- "1 $2" || print -r -- "$1 ${2}s"; }
 gb()    { awk -v b="$1" 'BEGIN { printf "%.1f", b / 1e9 }'; }
-typeset -A SZ   # bytes per home path, from the disk-map snapshot in a full scan
+typeset -A SZ   # bytes per home path, from the map: every folder of 1 MB or more down to MAPDEEP levels
+MAPDEEP=9       # Documents/Work/Projects/shop/wt-x/fe/apps/customer/.next is 9 levels below home
 typeset -A MEMO  # du results, so a path is measured once
+mapped() {  # mapped PATH: the map knows its size; a folder it doesn't list holds under 1 MB
+  [[ $#SZ -gt 0 && $1 == $HOME/?* ]] && (( ${#${(s:/:)${1#$HOME/}}} <= MAPDEEP ))
+}
 bytes() {  # sets REPLY to the size of $1 in bytes; no subshell, so the memo sticks
   local rel=${1#$HOME/} k
-  if [[ $1 == $HOME/* && -n ${SZ[$rel]} ]]; then REPLY=${SZ[$rel]}; return; fi
+  if mapped "$1"; then REPLY=${SZ[$rel]:-0}; return; fi
   [[ -n ${MEMO[$1]} ]] && { REPLY=${MEMO[$1]}; return; }
   k=$(du -xsk "$1" 2>/dev/null | awk '{ print $1 }')
   REPLY=$(( ${k:-0} * 1024 )); MEMO[$1]=$REPLY
@@ -78,7 +93,7 @@ bytes() {  # sets REPLY to the size of $1 in bytes; no subshell, so the memo sti
 sum_bytes() {  # one du call for the lot: hardlinks shared between the paths count once
   (( $# == 1 )) && { bytes "$1"; return; }
   local t=0 p k
-  for p in "$@"; do [[ $p == $HOME/* && -n ${SZ[${p#$HOME/}]} ]] || { t=-1; break; }; (( t += ${SZ[${p#$HOME/}]} )); done
+  for p in "$@"; do mapped "$p" || { t=-1; break; }; (( t += ${SZ[${p#$HOME/}]:-0} )); done
   (( t >= 0 )) && { REPLY=$t; return; }
   k=$(du -xsck "$@" 2>/dev/null | tail -1 | awk '{ print $1 }')
   REPLY=$(( ${k:-0} * 1024 ))
@@ -217,11 +232,15 @@ ask_owner() {  # ask_owner PATH: REPLY = the session decisions.tsv says to ask b
 }
 # Package-manager caches keep bare git repos of their own (uv git-v0, cargo git): no user checkout.
 PM_CACHES=("$HOME/.cache/uv" "$HOME/.cache/pip" "$HOME/.cargo/git" "$HOME/.cargo/registry" "$HOME/go/pkg/mod" "$HOME/.gradle/caches" "$HOME/.npm")
+typeset -A WALKED HASGIT ANDROID   # filled from the project walk: install folders already searched, and what was in them
 why_held() {
   never "$1" && { print never-touch; return; }
   # A git checkout inside (pip -e sources in .venv/src, a dev pod) may hold unpushed work.
   local pm=0 e; for e in $PM_CACHES; do [[ $1 == $e || $1 == $e/* ]] && pm=1; done
-  (( ! pm )) && [[ $1 != $2 && -d $1 && -n $(find "$1" -maxdepth 4 -name .git -print -quit 2>/dev/null) ]] && { print 'holds a git checkout'; return; }
+  if (( ! pm )) && [[ $1 != $2 && -d $1 ]]; then
+    if [[ -n ${WALKED[$1]} ]]; then e=${HASGIT[$1]}; else e=$(find "$1" -maxdepth 4 -name .git -print -quit 2>/dev/null); fi
+    [[ -n $e ]] && { print 'holds a git checkout'; return; }
+  fi
   app_running "$1" && { print 'app running'; return; }
   covers "$1" $KEEP && { print kept; return; }
   [[ -n $WT_SUFFIX && ( $1 == *$WT_SUFFIX/* || $1 == *$WT_SUFFIX ) ]] && { print 'session folder'; return; }
@@ -244,6 +263,59 @@ cand() {  # cand BACK CLASS REC WHAT ACTION BYTES PATH...  (ACTION rm: delete th
   print -r -- "$b"$'\t'"$back"$'\t'"$cls"$'\t'"$rec"$'\t'"$what"$'\t'"$act" >> "$cands"
 }
 
+# ---------------------------------------------------------------------------
+# The slow walks, all started here and read further down. They start after the process list was
+# taken: their own command lines name the very folders being checked.
+vol=$HOME; [[ -d /System/Volumes/Data ]] && vol=/System/Volumes/Data
+free0=$(( $(df -k "$vol" | awk 'NR == 2 { print $4 }') * 1024 ))
+map_pid= prev=
+if (( free0 >= MAPFREE )) && [[ -f $map ]] && command -v dua >/dev/null; then
+  mkdir -p "$state"
+  # Compare against the newest snapshot at least 20 hours old; a minutes-old one shows nothing.
+  for f in "$state"/*.stacks(N.om.mh+19) "$state"/*.stacks(N.om); do
+    [[ $(head -c 10 "$f") == '#disk-map ' ]] && { prev=$f; break; }
+  done
+  # One pass sizes everything. Sizing each deep install with du took 195 s of a 438 s scan (2026-12-29).
+  bash "$map" "$HOME" "$state" 6 "$work/sizes" $MAPDEEP > "$state/last-map.log" 2>&1 & map_pid=$!; BG+=($!)
+fi
+sys_pid=
+if [[ $(uname) == Darwin && ${STORAGE_RECLAIM_OUTSIDE:-1} != 0 ]]; then
+  {
+    du -xsk /Applications /Library /opt/homebrew /usr/local /private/var/folders /private/var/db /private/var/vm 2>/dev/null | awk '{ s += $1 } END { print s + 0 }' > "$work/outk" &
+    du -xsk /System/Library/AssetsV2/* "/Library/Application Support"/* 2>/dev/null | sort -rn | head -6 > "$work/sysdu" &
+    find /Applications /Library /System/Library/AssetsV2 /private/var/folders -xdev -type f -size +200M -mtime -3 2>/dev/null > "$work/bigout" &
+    wait
+  } & sys_pid=$!; BG+=($!)
+fi
+
+remote_refs() {  # read-only: no fetch, nothing local changes
+  git -C "$1" remote get-url origin >/dev/null 2>&1 || return 1
+  GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o ConnectTimeout=5} \
+    perl -e 'alarm shift; exec @ARGV' 6 git -C "$1" ls-remote --symref origin HEAD 'refs/heads/*' 2>/dev/null
+}
+walk_repos() {  # $work/repos: every repo; wtrepos: those with linked worktrees; refs/N, wt/N: origin's heads, git status
+  local g repo i=0 n=0 line
+  : > "$work/repos" > "$work/wtrepos" > "$work/wtlist"; mkdir -p "$work/refs" "$work/wt"
+  (( $#ROOTS )) || return
+  find $ROOTS -maxdepth 6 \( -name node_modules -o -name .next -o -name .venv -o -name Pods \) -prune -o -name .git -type d -prune -print 2>/dev/null \
+    | sed 's|/\.git$||' | sort -u > "$work/repos"
+  for repo in ${(f)"$(<"$work/repos")"}; do
+    g=("$repo"/.git/worktrees/*(N/)); (( $#g )) || continue
+    print -r -- "$repo" >> "$work/wtrepos"; (( i++ ))
+    # One ls-remote per repo with worktrees, all at once: each takes about 2 s over the network.
+    { remote_refs "$repo" > "$work/refs/$i" || rm -f "$work/refs/$i"; } &
+    for line in ${(f)"$(git -C "$repo" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p' | tail -n +2)"}; do
+      [[ -e $line ]] && print -r -- "$(( ++n ))"$'\t'"$line" >> "$work/wtlist"
+    done
+  done
+  # A git status that fails leaves no .ok: the worktree then counts as dirty.
+  tr '\t\n' '\0\0' < "$work/wtlist" | xargs -0 -n 2 -P 4 sh -c 'git -C "$2" status --porcelain --ignored > "$0/$1" 2>/dev/null && : > "$0/$1.ok"' "$work/wt"
+  wait
+}
+walk_repos & repo_pid=$!; BG+=($!)
+# Browser logins and editor history under ~/Library/Caches, found in one walk.
+find "$HOME/Library/Caches" -maxdepth 7 \( -name Cookies -o -name 'Local State' -o -name '*-profile' -o -name 'User Data' -o -name LocalHistory \) -print > "$work/marks" 2>/dev/null & marks_pid=$!; BG+=($!)
+
 # Agent sessions in the last IDLE days, by project folder.
 typeset -A CSLUG; typeset -aU CODEX_CWDS
 cdirs=("$HOME"/.claude*/projects(N-/)); [[ -n $CLAUDE_CONFIG_DIR ]] && cdirs+=("$CLAUDE_CONFIG_DIR"/projects(N-/))
@@ -261,6 +333,61 @@ session_recent() {
   return 1
 }
 PRUNE=(-name node_modules -o -name .git -o -name .next -o -name build -o -name dist -o -name target -o -name .venv -o -name Pods -o -name .gradle -o -name .turbo -o -name vendor)
+typeset -A DISP
+node='node_modules .next .nuxt .output .svelte-kit dist .turbo .vite .parcel-cache .expo coverage storybook-static android/build android/app/build android/.cxx android/app/.cxx android/.gradle ios/build'
+py='.venv venv __pycache__ .pytest_cache .mypy_cache .ruff_cache .tox build dist'
+gradle='build .gradle app/build .cxx app/.cxx'
+DISP=(package.json "$node" Cargo.toml target pyproject.toml "$py" requirements.txt "$py" setup.py "$py" Pipfile "$py"
+      build.gradle "$gradle" build.gradle.kts "$gradle" settings.gradle "$gradle" Podfile 'Pods build'
+      pubspec.yaml '.dart_tool build' composer.json vendor Package.swift .build)
+DEPS=(node_modules .venv venv Pods vendor .dart_tool)   # installs; the rest is build output
+# Without git nothing says a folder is ignored output, and nothing else holds a copy:
+# there, generic names like build/ or dist/ may be the user's work.
+AMBIG=(build dist out vendor .build .output coverage storybook-static)
+walk_projects() {  # $work/proj: "project<TAB>install or build folder"; $work/inside: "folder<TAB>.git or Android build in it"
+  : > "$work/proj" > "$work/inside"
+  (( $#ROOTS )) || return
+  local m d top rel p
+  local -A topof seen
+  local -a have
+  # Depth 8 reaches <root>/Work/Projects/shop/wt-x/fe/apps/customer/package.json.
+  for m in ${(f)"$(find $ROOTS -maxdepth 8 \( $PRUNE -o -name Pods -o -name .dart_tool -o -name .build \) -prune -o -type f \( -name package.json -o -name Cargo.toml -o -name pyproject.toml -o -name requirements.txt -o -name setup.py -o -name Pipfile -o -name build.gradle -o -name build.gradle.kts -o -name settings.gradle -o -name Podfile -o -name pubspec.yaml -o -name composer.json -o -name Package.swift \) -print 2>/dev/null)"}; do
+    d=${m:h}; have=()
+    for rel in ${=DISP[${m:t}]}; do [[ -d $d/$rel && -z ${seen[$d/$rel]} ]] && have+=("$rel"); done
+    (( $#have )) || continue
+    if [[ -z ${topof[$d]} ]]; then
+      topof[$d]=$(git -C "$d" rev-parse --show-toplevel 2>/dev/null || print -r -- "$d")
+      # Inside another repo's ignored folder with nothing tracked: no git covers it.
+      [[ ${topof[$d]} != $d && -z $(git -C "$d" ls-files 2>/dev/null | head -1) ]] && topof[$d]=$d
+    fi
+    top=${topof[$d]}
+    for rel in $have; do
+      p=$d/$rel
+      # Only what git ignores: a tracked dist/ or build/ is content.
+      if [[ -d $top/.git || -f $top/.git ]]; then
+        git -C "$d" check-ignore -q -- "$rel" 2>/dev/null || continue
+      else
+        [[ $rel == */* ]] || (( ${AMBIG[(Ie)$rel]} )) && continue
+      fi
+      seen[$p]=1; print -r -- "$top"$'\t'"$p" >> "$work/proj"
+    done
+  done
+  mkdir -p "$work/in"
+  cut -f2- "$work/proj" | tr '\n' '\0' | xargs -0 -n 1 -P 4 sh -c 'find "$1" -maxdepth 4 \( -name .git -o -type d \( -path "*/android/build" -o -path "*/android/.cxx" \) \) -prune -print 2>/dev/null | awk -v p="$1" "{ print p \"\t\" \$0 }" > "$0/$$"' "$work/in"
+  cat "$work/in"/*(N) /dev/null > "$work/inside"
+}
+walk_projects & proj_pid=$!; BG+=($!)
+
+# Only for --full: chats, git packs, Homebrew.
+if (( full )); then
+  chat_pid=
+  # A keep decision on a chat folder, or on anything in one, keeps every chat out.
+  for c in ${cdirs:A}; do covers "$c" $KEEP && CHATDAYS=0; done
+  if (( CHATDAYS )); then python3 -I "$here/chat-images.py" --days $CHATDAYS --tsv > "$work/chat" 2> "$work/chat.err" & chat_pid=$!; BG+=($!); fi
+  { while kill -0 $repo_pid 2>/dev/null; do sleep 0.3; done; python3 -I "$here/repack.py" --find --min $(( MIN / 1000000 )) < "$work/repos" > "$work/packs" 2>/dev/null; } & pack_pid=$!; BG+=($!)
+  if command -v brew >/dev/null; then zsh "$here/brew-old.sh" --list > "$work/brew" 2>/dev/null & brew_pid=$!; BG+=($!); fi
+fi
+
 IDLE_NOTE=
 idle() {  # idle DIR: no commit, file edit or agent session in IDLE days, nothing running in it
   local t=$1 ct c
@@ -310,23 +437,15 @@ print -r -- "keep-lists: $(tilde "$conf")/never-touch.txt, decisions.tsv"
 
 snap=
 h "WHAT GREW SINCE THE LAST RUN (home folder)"
-vol=$HOME; [[ -d /System/Volumes/Data ]] && vol=/System/Volumes/Data
-free0=$(( $(df -k "$vol" | awk 'NR == 2 { print $4 }') * 1024 ))
 if (( free0 < MAPFREE )); then
   # A full disk is when this runs most; the snapshot and its treemap need a few MB each.
   print -r -- "(map skipped: $(( free0 / 1000000 )) MB free, under $(( MAPFREE / 1000000 )) MB; sizes come from du, no diff this run)"
-elif [[ -f $map ]] && command -v dua >/dev/null; then
-  mkdir -p "$state"
-  # Compare against the newest snapshot at least 20 hours old; a minutes-old one shows nothing.
-  prev=
-  for f in "$state"/*.stacks(N.om.mh+19) "$state"/*.stacks(N.om); do
-    [[ $(head -c 10 "$f") == '#disk-map ' ]] && { prev=$f; break; }
-  done
-  bash "$map" "$HOME" "$state" 6 > "$state/last-map.log" 2>&1
+elif [[ -n $map_pid ]]; then
+  wait $map_pid
   snap=$(sed -n 's/^snapshot: //p' "$state/last-map.log" | tail -1)
   if [[ -f $snap ]]; then
     print -r -- "map: ${snap%.stacks}.html (lists every folder name under ~; don't share it)"
-    while IFS=$'\t' read -r b p; do SZ[$p]=$b; done < <(python3 -I "$report" prefixes "$snap" --min 1000000)
+    while IFS=$'\t' read -r b p; do SZ[$p]=$b; done < "$work/sizes"
     if [[ -n $prev && $prev != $snap ]]; then
       python3 -I "$report" diff "$prev" "$snap" --depth 4 --top 12
     else
@@ -350,22 +469,14 @@ fi
 # ---------------------------------------------------------------------------
 h "WORKTREES"
 typeset -gA GITROW
-remote_refs() {  # read-only: no fetch, nothing local changes
-  git -C "$1" remote get-url origin >/dev/null 2>&1 || return 1
-  GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o ConnectTimeout=5} \
-    perl -e 'alarm shift; exec @ARGV' 6 git -C "$1" ls-remote --symref origin HEAD 'refs/heads/*' 2>/dev/null
-}
 # Skipped only when an install or a build provably recreates it. Generic names (dist, build,
 # .data, .cache) can hold a local database or the only copy, so they count as local-only.
 LOCAL_ONLY_SKIP='(^|/)(node_modules|\.next|\.nuxt|\.turbo|\.vite|\.expo|\.gradle|\.cxx|Pods|DerivedData|__pycache__|\.venv|venv|\.dart_tool)(/|$)|\.DS_Store$|\.tsbuildinfo$'
 wt_rows=()
-repos=(); (( $#ROOTS )) && repos=(${(f)"$(find $ROOTS -maxdepth 4 -name .git -type d -prune 2>/dev/null)"})
-wtrepos=()
-for g in $repos; do (( $(git -C "${g:h}" worktree list --porcelain 2>/dev/null | grep -c '^worktree ') > 1 )) && wtrepos+=("${g:h}"); done
-# One ls-remote per repo with worktrees, all at once: each takes about 2 s over the network.
-rdir=$(mktemp -d); i=0
-for repo in $wtrepos; do (( i++ )); { remote_refs "$repo" > "$rdir/$i" || rm -f "$rdir/$i"; } & done
-wait
+wait $repo_pid
+typeset -A WTN; while IFS=$'\t' read -r n p; do WTN[$p]=$n; done < "$work/wtlist"
+wtrepos=(${(f)"$(<"$work/wtrepos")"})
+rdir=$work/refs
 i=0
 for repo in $wtrepos; do
   (( i++ )); online=0; refs=
@@ -386,7 +497,8 @@ for repo in $wtrepos; do
           else
             bytes "$wt"; size=$REPLY
             # A git status that fails tells nothing: treat the worktree as dirty.
-            if st=$(git -C "$wt" status --porcelain 2>/dev/null); then dirty=${#${(f)st}}; else dirty='?'; fi
+            stf=$work/wt/${WTN[$wt]:-none}
+            if [[ -f $stf.ok ]]; then dirty=$(grep -vc '^!! ' "$stf"); else dirty='?'; fi
 
             ct=$(git -C "$wt" log -1 --format=%ct 2>/dev/null); ct=${ct:-0}
             on=0 merged=0 how=
@@ -403,9 +515,8 @@ for repo in $wtrepos; do
             done
             # Ignored files no install or build recreates (.env and the like) live only here;
             # the ones identical to the main checkout's copy don't count.
-            lo=0
-            ign=$(git -C "$wt" status --ignored --porcelain 2>/dev/null) || lo='?'
-            [[ $lo == 0 ]] && for f in ${(f)"$(print -r -- "$ign" | sed -n 's/^!! //p' | grep -vE "$LOCAL_ONLY_SKIP")"}; do
+            lo=0; [[ -f $stf.ok ]] || lo='?'
+            [[ $lo == 0 ]] && for f in ${(f)"$(sed -n 's/^!! //p' "$stf" | grep -vE "$LOCAL_ONLY_SKIP")"}; do
               f=${f%/}
               [[ -f $wt/$f ]] && cmp -s "$wt/$f" "$main/$f" && continue
               [[ -d $wt/$f ]] && diff -rq "$wt/$f" "$main/$f" >/dev/null 2>&1 && continue
@@ -444,7 +555,6 @@ for repo in $wtrepos; do
     esac
   done
 done
-rm -rf "$rdir"
 if (( $#wt_rows )); then print -l -- $wt_rows | sort -t$'\t' -k1,1nr | cut -f2-
 else print -r -- "(no linked worktrees under the project roots)"; fi
 print -r -- "(a worktree goes in the table when it is clean, not in use or locked, on origin or merged,"
@@ -452,41 +562,16 @@ print -r -- " and its local-only files match the main checkout)"
 
 # ---------------------------------------------------------------------------
 h "PROJECTS (idle = no commit, edit or agent session in $IDLE d, and nothing running in it)"
-typeset -A DISP
-node='node_modules .next .nuxt .output .svelte-kit dist .turbo .vite .parcel-cache .expo coverage storybook-static android/build android/app/build android/.cxx android/app/.cxx android/.gradle ios/build'
-py='.venv venv __pycache__ .pytest_cache .mypy_cache .ruff_cache .tox build dist'
-gradle='build .gradle app/build .cxx app/.cxx'
-DISP=(package.json "$node" Cargo.toml target pyproject.toml "$py" requirements.txt "$py" setup.py "$py" Pipfile "$py"
-      build.gradle "$gradle" build.gradle.kts "$gradle" settings.gradle "$gradle" Podfile 'Pods build'
-      pubspec.yaml '.dart_tool build' composer.json vendor Package.swift .build)
-DEPS=(node_modules .venv venv Pods vendor .dart_tool)   # installs; the rest is build output
-# Without git nothing says a folder is ignored output, and nothing else holds a copy:
-# there, generic names like build/ or dist/ may be the user's work.
-AMBIG=(build dist out vendor .build .output coverage storybook-static)
-typeset -A PROJ TOPOF
-if (( ${#ROOTS} )); then
-  for m in ${(f)"$(find $ROOTS -maxdepth 6 \( $PRUNE -o -name Pods -o -name .dart_tool -o -name .build \) -prune -o -type f \( -name package.json -o -name Cargo.toml -o -name pyproject.toml -o -name requirements.txt -o -name setup.py -o -name Pipfile -o -name build.gradle -o -name build.gradle.kts -o -name settings.gradle -o -name Podfile -o -name pubspec.yaml -o -name composer.json -o -name Package.swift \) -print 2>/dev/null)"}; do
-    d=${m:h}
-    if [[ -z ${TOPOF[$d]} ]]; then
-      TOPOF[$d]=$(git -C "$d" rev-parse --show-toplevel 2>/dev/null || print -r -- "$d")
-      # Inside another repo's ignored folder with nothing tracked: no git covers it.
-      [[ ${TOPOF[$d]} != $d && -z $(git -C "$d" ls-files 2>/dev/null | head -1) ]] && TOPOF[$d]=$d
-    fi
-    top=${TOPOF[$d]}
-    [[ -n ${GITROW[$top]} ]] && continue   # the whole worktree is already a row
-    for rel in ${=DISP[${m:t}]}; do
-      p=$d/$rel
-      [[ -d $p ]] || continue
-      # Only what git ignores: a tracked dist/ or build/ is content.
-      if [[ -d $top/.git || -f $top/.git ]]; then
-        git -C "$d" check-ignore -q -- "$rel" 2>/dev/null || continue
-      else
-        [[ $rel == */* ]] || (( ${AMBIG[(Ie)$rel]} )) && continue
-      fi
-      [[ $'\n'${PROJ[$top]}$'\n' == *$'\n'$p$'\n'* ]] || PROJ[$top]+=$p$'\n'
-    done
-  done
-fi
+typeset -A PROJ
+wait $proj_pid
+while IFS=$'\t' read -r top p; do
+  WALKED[$p]=1
+  [[ -n ${GITROW[$top]} ]] || PROJ[$top]+=$p$'\n'   # the whole worktree is already a row
+done < "$work/proj"
+# What the search inside each install found: a git checkout, or Android build output.
+while IFS=$'\t' read -r p x; do
+  if [[ ${x:t} == .git ]]; then HASGIT[$p]=$x; else ANDROID[$p]+=$x$'\n'; fi
+done < "$work/inside"
 proj_rows=()
 for top in ${(k)PROJ}; do
   paths=(${(f)PROJ[$top]})
@@ -508,7 +593,7 @@ for top in ${(k)PROJ}; do
     out=()
     for p in $kept; do (( ${DEPS[(Ie)${p:t}]} )) || out+=("$p"); done
     for nm in ${(M)kept:#*/node_modules}; do
-      out+=(${(f)"$(find "$nm" -maxdepth 4 -type d \( -path '*/android/build' -o -path '*/android/.cxx' \) -prune -print 2>/dev/null)"})
+      out+=(${(f)ANDROID[$nm]})
     done
     if (( $#out )); then
       names=(${(u)${${out[@]#$top/}//node_modules\/*\/android\/*/android build in node_modules}})
@@ -569,9 +654,18 @@ sift "" $upd; (( $#reply )) && cand none Q 1 "updater leftovers (${(j:, :)${repl
 # Caches refill on their own. Browser profiles (Cookies, Local State, *-profile, User Data)
 # hold logins and are not caches, wherever they sit.
 profiles=() LOOKD=()
+wait $marks_pid; MARKS=(${(f)"$(<"$work/marks")"})
+marks_in() {  # marks_in DIR LEVELS: reply = what that walk found at or up to LEVELS below DIR
+  local f r; reply=()
+  for f in $MARKS; do
+    [[ $f == "$1" || $f == "$1"/* ]] || continue
+    r=${f#"$1"}; (( ${#r//[^\/]/} <= $2 )) && reply+=("$f")
+  done
+}
 profile_roots() {  # profile_roots DIR: the profile folders inside DIR, as paths relative to DIR ('.' = DIR itself)
   local f r
-  for f in ${(f)"$(find "$1" -maxdepth 5 \( -name Cookies -o -name 'Local State' -o -name '*-profile' -o -name 'User Data' \) -print 2>/dev/null)"}; do
+  marks_in "$1" 5
+  for f in ${reply:#*/LocalHistory}; do
     case ${f:t} in
       Cookies) r=${f:h}; [[ ${r:t} == (Default|Profile*) ]] && r=${r:h} ;;
       'Local State') r=${f:h} ;;
@@ -621,7 +715,7 @@ for c in "$HOME"/Library/Caches/*(N/); do
   fi
   (( shallow )) && { hold_as 'browser profile' "$c"; continue; }
   # JetBrains keeps Local History (your edit history) under Caches.
-  [[ -n $(find "$c" -maxdepth 3 -name LocalHistory -print -quit 2>/dev/null) ]] && { hold_as 'editor history' "$c"; continue; }
+  marks_in "$c" 3; [[ -n ${(M)reply:#*/LocalHistory} ]] && { hold_as 'editor history' "$c"; continue; }
   sift "" "$c"; (( $#reply )) || continue
   # An update an app downloaded (Sparkle, Mozilla's updater) is junk once installed or skipped.
   u=; [[ -d $c/org.sparkle-project.Sparkle ]] && u=$c/org.sparkle-project.Sparkle
@@ -652,6 +746,33 @@ done
 sift "" $dd_idle;   (( $#reply )) && cand rebuild Q 1 "Xcode DerivedData, $(n_of $#reply project) untouched $IDLE+ d" rm - $reply
 sift "" $dd_recent; (( $#reply )) && cand rebuild Q 0 "Xcode DerivedData, $(n_of $#reply 'recent project')" rm - $reply
 
+if (( full )); then
+  # Images and PDFs in old Claude chats, only with chat_image_days set. They can't be had back, so never in rec.
+  if [[ -n $chat_pid ]]; then
+    wait $chat_pid; chat_b=0 chat_n= chat_young=
+    IFS=$'\t' read -r chat_b chat_n chat_young < "$work/chat"
+    (( ${chat_b:-0} )) && cand gone Q 0 "images and PDFs older than $CHATDAYS d in $(n_of $chat_n 'Claude chat') (all text stays)" "python3 -I ${(q)here}/chat-images.py --days $CHATDAYS --apply" "$chat_b"
+  fi
+  # The same objects in more than one pack: a repack keeps every object and drops the copies.
+  wait $pack_pid
+  while IFS=$'\t' read -r b n p; do
+    never "$p" || covers "$p" $KEEP $LOCKED_TREES && continue
+    [[ -n $WT_SUFFIX && ( $p == *$WT_SUFFIX/* || $p == *$WT_SUFFIX ) ]] && continue
+    cand none Q 1 "duplicate git objects in $(tilde "$p") ($n packs; repack, nothing lost)" "python3 -I ${(q)here}/repack.py ${(q)p}" "$b" "$p"
+  done < "$work/packs"
+  # Old versions only: the download cache already has its own row. brew cleanup takes everything
+  # at once, so one version that runs or is kept holds the row.
+  if [[ -n $brew_pid ]]; then
+    wait $brew_pid; b=0 n=0 why= x=
+    while IFS=$'\t' read -r s p; do
+      (( b += s, n++ ))
+      if never "$p" || covers "$p" $KEEP; then why=kept x=$p; elif [[ -z $why ]] && grep -qF -- "$p/" "$db"; then why='in use' x=$p; fi
+    done < "$work/brew"
+    if [[ -n $why ]]; then print -r -- "$why"$'\t'"$b"$'\t'"Homebrew: $(n_of $n 'old version'), because of $x" >> "$held"
+    elif (( n )); then cand none Q 1 "Homebrew: $(n_of $n 'old version') (brew cleanup)" "zsh ${(q)here}/brew-old.sh --apply" "$b"; fi
+  fi
+fi
+
 # Downloads nothing uses: simulator runtimes without a device, emulator images without an AVD.
 h "SYSTEM SIDE"
 if command -v xcrun >/dev/null; then
@@ -678,8 +799,7 @@ fi
 if [[ $(uname) == Darwin ]]; then
   diskutil info / 2>/dev/null | grep -E "Container Free Space" | sed 's/^ *//'
   print -r -- "local snapshots: $(tmutil listlocalsnapshots / 2>/dev/null | grep -vc '^Snapshots for')"
-  du -xsk /System/Library/AssetsV2/* "/Library/Application Support"/* 2>/dev/null | sort -rn | head -6 \
-    | awk -F'\t' '{ printf "%.1f GB  %s\n", $1 * 1024 / 1e9, $2 }'
+  if [[ -n $sys_pid ]]; then wait $sys_pid; awk -F'\t' '{ printf "%.1f GB  %s\n", $1 * 1024 / 1e9, $2 }' "$work/sysdu"; fi
 fi
 for v in "$HOME/Library/Application Support/Claude/vm_bundles" "$HOME/Library/Containers/com.docker.docker" "$sdk" \
          "$HOME/.gradle" "$HOME/Library/Developer/CoreSimulator/Devices"; do
@@ -694,7 +814,7 @@ h "DRAINS"
 print -r -- "swap: $(sysctl -n vm.swapusage 2>/dev/null) (on the same disk; returns when apps close)"
 print -r -- "claude sessions: $(pgrep -x claude | grep -c .), codex processes: $(pgrep -f codex | grep -c .), MCP helpers: $(pgrep -f mcp | grep -c .)"
 print -r -- "big files written in the last 3 days outside home:"
-find /Applications /Library /System/Library/AssetsV2 /private/var/folders -xdev -type f -size +200M -mtime -3 2>/dev/null \
+[[ -f $work/bigout ]] && cat "$work/bigout" \
   | while read -r f; do printf "  %s\t%s\t%s\n" "$(du -h "$f" | cut -f1)" "$(stat -f %Sm -t '%m-%d %H:%M' "$f" 2>/dev/null)" "$f"; done | sort -rh | head -6
 
 # ---------------------------------------------------------------------------
@@ -708,7 +828,7 @@ skipname='(node_modules|.git|.next|.nuxt|.turbo|.venv|venv|target|Pods|.gradle|b
 done_l=()
 if (( $#SZ )); then
   for rel in ${(o)${(k)SZ}}; do
-    (( SZ[$rel] >= LOOKMIN )) || continue
+    b=${SZ[$rel]}; (( b >= LOOKMIN )) || continue   # not SZ[$rel] in the math: a name like "(auth)" breaks it
     p=$HOME/$rel; inr=0
     for r in $ROOTS; do [[ $p == $r/* ]] && inr=1; done
     (( inr )) || continue
@@ -749,17 +869,33 @@ if [[ -f $snap ]]; then
     [[ $(uname) == Darwin ]] && print -r -- "(Full Disk Access for the terminal makes these readable)"
   fi
   # How much of the used space the scan saw: the home map plus the big folders outside it.
-  if [[ $(uname) == Darwin ]]; then
+  if [[ -s $work/outk ]]; then
     homeb=$(awk '!/^#/ { s += $NF } END { printf "%.0f", s }' "$snap")
-    outk=$(du -xsk /Applications /Library /opt/homebrew /usr/local /private/var/folders /private/var/db /private/var/vm 2>/dev/null | awk '{ s += $1 } END { print s + 0 }')
+    outk=$(<"$work/outk")
     usedb=$(( $(df -k "$vol" | awk 'NR == 2 { print $3 }') * 1024 ))
-    seen=$(( homeb + outk * 1024 ))
-    print -r -- "measured: home $(gb $homeb) GB + apps and system folders $(gb $(( outk * 1024 ))) GB = $(gb $seen) GB of $(gb $usedb) GB used; $(gb $(( usedb > seen ? usedb - seen : 0 ))) GB not seen (unreadable folders, other system files, purgeable space)"
+    seen=$(( homeb + outk * 1024 )); unseen=$(( usedb > seen ? usedb - seen : 0 ))
+    print -r -- "measured: home $(gb $homeb) GB + apps and system folders $(gb $(( outk * 1024 ))) GB = $(gb $seen) GB of $(gb $usedb) GB used; $(gb $unseen) GB not seen (unreadable folders, other system files, purgeable space)"
   fi
 fi
 }
 
 details > "$body"
+
+analysis() {  # --full only, printed under the table
+  h "STORAGE ANALYSIS"
+  python3 -I "$report" trend "$state"/*.stacks(N) 2>/dev/null
+  print
+  if (( ! CHATDAYS )); then
+    chat_b=0; for c in ${(u)cdirs:A}; do bytes "$c"; (( chat_b += REPLY )); done
+    (( chat_b >= 1e9 )) && print -r -- "Claude chats: $(gb $chat_b) GB. Not opened: chat_image_days is off, or decisions.tsv keeps them."
+  elif [[ -s $work/chat ]]; then
+    print -r -- "Claude chats: $(gb ${chat_young:-0}) GB of images and PDFs are younger than $CHATDAYS days."
+    [[ -f $state/chat-images.log ]] && print -r -- "last clean-up: $(grep -E '^[0-9]' "$state/chat-images.log" | tail -1)"
+  else print -r -- "Claude chats: not checked ($(tail -1 "$work/chat.err" 2>/dev/null))"; fi
+  (( ${unseen:-0} >= 1e9 )) && print -r -- "Not visible to the scan: $(gb $unseen) GB, some of it in Trash, Movies, Pictures and Music. To size those, paste in Terminal.app:"$'\n'"  du -sh ~/.Trash ~/Movies ~/Pictures ~/Music"
+  [[ -f $snap ]] && print -r -- "Clickable map:"$'\n'"${snap%.stacks}.html"
+}
+(( full )) && analysis > "$ana"
 
 # ---------------------------------------------------------------------------
 # QUICK WINS first: the biggest rows, then the rec set and what it would leave free.
@@ -774,10 +910,12 @@ sort -t$'\t' -k1,1nr "$cands" | awk -F'\t' -v min=$MIN -v free=$free -v acts="$a
     print id "\t" $6 > acts
     if ($4 == 1 && $3 != "R") { rec = rec " " id; rb += $1 }
     if ($3 == "R") anyr = 1
+    if ($2 == "gone") anyg = 1
   }
   END {
     if (!n) { print "nothing over " min / 1e6 " MB to take right now"; exit }
     print "back: none = junk · regrows = on its own · rebuild = install/build · download = on next use · git = from origin"
+    if (anyg) print "gone = can\047t be had back"
     if (anyr) print "R = deleting needs your password"
     if (rec) printf "rec =%s · %.1f → ~%.1f GB free\n", rec, free / 1e9, (free + rb) / 1e9
     else print "rec = nothing safe to take without asking"
@@ -788,7 +926,7 @@ line=${held_line:+held: $held_line}
 (( ${look_n:-0} )) && line+="${line:+ · }needs a look: $look_n, $(gb $look_b) GB"
 [[ -n $line ]] && print -r -- "$line"
 
-cat "$body"
+cat "$ana" "$body"
 h "ACTIONS (the command behind each ID; recheck.sh re-checks for use right before it deletes)"
 cat "$acts"
 printf '\nSurvey only, nothing deleted. %d s.\n' $(( SECONDS - t0 ))

@@ -27,6 +27,10 @@ bash <this skill's folder>/scripts/map.sh <path> [out-dir] [depth]
 - If one scan covers a parent folder of the other, the diff narrows the bigger one on its own. It also caps the depth at what both scans can resolve.
 - A snapshot without the header doesn't record its root, so the diff refuses it. Pass `--same-root` if both scans cover the same folder, or `--narrow-old Documents/projects` (the subfolder's path inside the bigger scan).
 
+**The trend:** `python3 scripts/report.py trend *.stacks` puts the biggest folders side by side, one column per day, and names the subfolder behind the growth.
+
+**Deeper sizes in one pass:** `map.sh <path> <out-dir> 6 sizes.tsv 9` also writes every folder of 1 MB or more down to level 9 as `bytes<TAB>path`. The snapshot stays at depth 6. Sizing many deep folders with `du` one by one took 195 s where one pass took 23 s.
+
 **Reading the summary:** it shows the largest entries at depth 1 and 2, the largest folders at the scan depth, and a section of folder names that usually hold rebuildable output (`node_modules`, `build`, `Caches`, `worktrees` and similar). A hit there means "look here". It doesn't mean "safe to delete". Browser profiles (`ms-playwright-mcp*`, `*-profile`, `User Data`) get their own line: they hold logins, so only their cache subfolders are rebuildable.
 
 ## Numbers that lie, per OS

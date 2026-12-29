@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs scan.sh against a fake HOME: checks the table, what it holds back and why,
-# and that it deletes nothing. macOS (lsof, BSD tools); disk-map has its own suite.
+# and that it deletes nothing, plain and with --full. macOS (lsof, BSD tools); disk-map has its own suite.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 scan="$here/../skills/storage-reclaim/scripts/scan.sh"
@@ -132,6 +132,29 @@ mkdir -p "$D/agentproj"; echo '{}' > "$D/agentproj/package.json"; printf 'node_m
 g -C "$D/agentproj" init -q && g -C "$D/agentproj" add . && g -C "$D/agentproj" commit -qm init
 mb "$D/agentproj/.next/cache/x" 1; mb "$D/agentproj/renders/r1" 3
 
+# What an earlier scan missed: repos one folder deeper, their worktrees under <repo>--wt/feat/<name>,
+# and builds inside a monorepo worktree's apps (nine levels below home in the real case).
+G=$D/Work/Projects/shop; mkdir -p "$G"
+node_project "$G/site"; g -C "$G/site" remote add origin "$fake/remotes/origin.git"
+g -C "$G/site" worktree add -q "$G/site--wt/feat/cart" -b cart; g -C "$G/site" push -q origin cart
+mb "$G/site--wt/feat/cart/.next/x" 1; echo 'B=1' > "$G/site--wt/feat/cart/.env"
+node_project "$G/fe"; mkdir -p "$G/fe/apps/customer" "$G/fe/apps/kept/.next"
+echo '{}' > "$G/fe/apps/customer/package.json"; echo '{}' > "$G/fe/apps/kept/package.json"; echo 'tracked' > "$G/fe/apps/kept/.next/a"
+g -C "$G/fe" add apps/customer; g -C "$G/fe" add -f apps/kept; g -C "$G/fe" commit -qm apps
+g -C "$G/fe" worktree add -q "$G/wt-menu/fe" -b menu
+mb "$G/wt-menu/fe/apps/customer/.next/x" 1
+# --full: two repos holding 3 MB twice (one locked), a chat with an old image, and Homebrew.
+for t in twice twice-locked; do
+  node_project "$D/$t"; dd if=/dev/urandom of="$D/$t/big" bs=1048576 count=3 2>/dev/null
+  g -C "$D/$t" add big; g -C "$D/$t" commit -qm big; g -C "$D/$t" repack -a -d -q; echo more > "$D/$t/more"; g -C "$D/$t" add more; g -C "$D/$t" commit -qm more
+  g -C "$D/$t" cat-file --batch-all-objects --batch-check='%(objectname)' | g -C "$D/$t" pack-objects -q "$D/$t/.git/objects/pack/pack" >/dev/null
+done
+mkdir -p "$D/twice-locked/.locks"; echo held > "$D/twice-locked/.locks/session-b"
+mkdir -p "$fake/.claude/projects/-a"
+python3 -I -c 'import json; print(json.dumps({"timestamp": "2025-01-01T00:00:00Z", "message": {"content": [{"type": "image", "source": {"type": "base64", "data": "A" * 90000}}]}}))' > "$fake/.claude/projects/-a/old.jsonl"
+# A live session, so the chat clean-up can tell running chats apart.
+mkdir -p "$fake/.claude/sessions"; echo "{\"pid\": $$, \"sessionId\": \"live-1\"}" > "$fake/.claude/sessions/1.json"
+
 # Everything old enough to count as idle.
 find "$fake" -exec touch -h -t "$stamp" {} + 2>/dev/null
 echo fresh > "$fake/Library/Developer/Xcode/DerivedData/App-abc/Build/Products/x"
@@ -166,16 +189,31 @@ case "$*" in
   "simctl list devices -j") echo '{"devices": {}}' ;;
 esac
 EOF
-chmod +x "$fake/bin/xcrun"
+# A stand-in brew with two old versions. With FAKE_BREW_BUSY set, one of them still runs.
+cat > "$fake/bin/brew" <<EOF
+#!/bin/sh
+[ "\$1 \$2" = "cleanup -n" ] || { echo "brew \$*" >> "$fake/brew-ran"; exit 1; }
+echo "Would remove: $fake/brew/Cellar/foo/1.0\${FAKE_BREW_BUSY:+-busy} (1,234 files, 1.5GB)"
+echo "Would remove: $fake/brew/Cellar/bar/2.0 (12 files, 250.5MB)"
+echo "Would remove: $fake/Library/Caches/Homebrew/foo--1.0.tar.gz (900MB)"
+echo "==> This operation would free approximately 2.7GB of disk space."
+EOF
+chmod +x "$fake/bin/xcrun" "$fake/bin/brew"
+(exec -a "$fake/brew/Cellar/foo/1.0-busy/bin/foo" sleep 300) & pids+=($!); disown $!
 
 mkdir -p "$fake/cwd"; echo junk > "$fake/cwd/zzz-file"   # a first run must not read the cwd
 snapshot() { (cd "$fake" && find . -path ./.config -prune -o -path ./.local -prune -o -print | LC_ALL=C sort && find . -path ./.config -prune -o -path ./.local -prune -o -type f -exec cksum {} + | LC_ALL=C sort); }
 before=$(snapshot)
 
-run() { env -u XDG_CONFIG_HOME -u XDG_STATE_HOME -u CLAUDE_CONFIG_DIR -u CODEX_HOME HOME="$fake" PATH="$fake/bin:$PATH" STORAGE_RECLAIM_MIN_MB=0 STORAGE_RECLAIM_ROWS=50 STORAGE_RECLAIM_LOOK_MB=2 \
+run() { env -u XDG_CONFIG_HOME -u CLAUDE_CONFIG_DIR -u CODEX_HOME XDG_STATE_HOME="$fake/.local/${st:-state}" HOME="$fake" PATH="$fake/bin:$PATH" STORAGE_RECLAIM_MIN_MB=0 STORAGE_RECLAIM_ROWS=50 STORAGE_RECLAIM_LOOK_MB=2 \
   STORAGE_RECLAIM_PROJECT_ROOTS="$fake/Documents:$fake/Dev/code" \
   STORAGE_RECLAIM_LOCK_DIR=.locks STORAGE_RECLAIM_WORKTREE_SUFFIX=-worktrees zsh "$scan" "$@" 2>&1; }
+# Three scans side by side, each with its own state folder: they only read the fake HOME.
+# full-on has chat_image_days set; full-off has the default, and a Homebrew version that runs.
+(cd "$fake/cwd" && st=full-on STORAGE_RECLAIM_OUTSIDE=0 STORAGE_RECLAIM_CHAT_IMAGE_DAYS=7 run --full > "$fake/.local/full-on.out"; echo $? > "$fake/.local/full-on.status") & on=$!
+(cd "$fake/cwd" && st=full-off STORAGE_RECLAIM_OUTSIDE=0 FAKE_BREW_BUSY=1 run --full > "$fake/.local/full-off.out"; echo $? > "$fake/.local/full-off.status") & off=$!
 out=$(cd "$fake/cwd" && run); status=$?
+wait $on $off
 after=$(snapshot)
 
 [ "$status" -eq 0 ] && s=ok || s=bad; check "exits 0" $s
@@ -284,6 +322,38 @@ if command -v dua >/dev/null 2>&1; then
 fi
 check "prints the survey-only footer" "$(has 'nothing deleted')"
 [ "$before" = "$after" ] && s=ok || s=bad; check "fake HOME unchanged outside the keep-lists (nothing deleted)" $s
+
+# The reach fixes.
+check "a repo five levels down has its nested worktree listed" "$(has 'shop/site--wt/feat/cart  [cart, 0 dirty')"
+[ -z "$(id_of 'worktree ~/Documents/Work/Projects/shop/site--wt/feat/cart')" ] && s=ok || s=bad; check "NOT proposed whole: that worktree's .env is the only copy" $s
+row 'shop/site--wt/feat/cart: .next' | grep -q rebuild && s=ok || s=bad; check "its idle .next gets a rebuild row" $s
+row 'shop/wt-menu/fe: apps/customer/.next' | grep -q rebuild && s=ok || s=bad; check "a build under a monorepo worktree's apps gets a row" $s
+case "$out" in *"apps/kept/.next"*) s=bad;; *) s=ok;; esac; check "NOT proposed: a .next folder git tracks" $s
+
+# Plain stays plain; --full adds its rows and the analysis under the same table.
+case "$out" in *"STORAGE ANALYSIS"*|*"Claude chat"*|*"duplicate git"*|*"Homebrew: "*) s=bad;; *) s=ok;; esac; check "a plain scan has no full-mode rows" $s
+plain=$out; out=$(cat "$fake/.local/full-on.out"); rec=$(printf '%s\n' "$out" | sed -n 's/^rec = \(.*\) · .*/\1/p')
+[ "$(cat "$fake/.local/full-on.status")" = 0 ] && s=ok || s=bad; check "--full exits 0" $s
+i=$(id_of 'older than 7 d in 1 Claude chat'); [ -n "$i" ] && s=ok || s=bad; check "full, chat_image_days 7: old images get a row" $s
+case " $rec " in *" $i "*) s=bad;; *) s=ok;; esac; check "full: that row is NOT in rec" $s
+row 'Claude chat' | grep -q ' gone ' && s=ok || s=bad; check "full: that row says gone, and the legend explains it" "$([ $s = ok ] && has "gone = can't be had back")"
+check "full: its action passes the setting on" "$(has 'chat-images.py --days 7 --apply')"
+i=$(id_of 'duplicate git objects in ~/Documents/twice '); case " $rec " in *" $i "*) s=ok;; *) s=bad;; esac; [ -n "$i" ] || s=bad; check "full: the repo holding its objects twice gets a row, in rec" $s
+[ "$(row 'duplicate git objects' | wc -l | tr -d ' ')" = 1 ] && s=ok || s=bad; check "NOT proposed: repos without duplicates, or locked" $s
+row 'Homebrew: 2 old versions' | grep -q ' 1\.8 ' && s=ok || s=bad; check "full: Homebrew counts old versions, not its download cache" $s
+check "full: the Homebrew action checks for use again" "$(has 'brew-old.sh --apply')"
+[ ! -e "$fake/brew-ran" ] && s=ok || s=bad; check "brew only ever ran as a dry run" $s
+case "$out" in "QUICK WINS · "*"=== STORAGE ANALYSIS"*"=== "*"=== ACTIONS"*) s=ok;; *) s=bad;; esac; check "full: the analysis sits between the table and the details" $s
+held_part() { printf '%s\n' "$1" | sed -n '/^=== HELD BACK/,/^dev processes/p'; }
+[ -n "$(held_part "$plain")" ] && [ "$(held_part "$plain")" = "$(held_part "$out")" ] && s=ok || s=bad; check "full holds back exactly what plain does" $s
+
+out=$(cat "$fake/.local/full-off.out")
+[ "$(cat "$fake/.local/full-off.status")" = 0 ] && s=ok || s=bad; check "--full without chat_image_days exits 0" $s
+[ -z "$(id_of 'Claude chat')" ] && [ -z "$(ls "$fake/.local/full-off/storage-reclaim" 2>/dev/null | grep chat-images)" ] && s=ok || s=bad; check "chat_image_days 0: no chat row, and the chat script never ran" $s
+[ -z "$(id_of 'Homebrew: ')" ] && s=ok || s=bad; check "NOT proposed: Homebrew while an old version runs" $s
+check "the Homebrew hold names the version" "$(has "because of $fake/brew/Cellar/foo/1.0-busy  [in use]")"
+out=$(run --nonsense); [ $? -eq 2 ] && s=ok || s=bad; check "an unknown option stops with usage" $s
+out=$plain
 
 # recheck.sh: the delete-time re-check, then a delete.
 rc="$here/../skills/storage-reclaim/scripts/recheck.sh"

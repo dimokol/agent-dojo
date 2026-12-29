@@ -1,6 +1,6 @@
 ---
 name: storage-reclaim
-description: Free disk space on macOS or Windows without deleting anything a process or another agent session is using, or the only copy of something. Leads with a ranked table of quick wins and a one-word "rec" option. Use when "free up space", "clean up my disk", "disk is full", "what's eating my disk", "reclaim space", a build or install fails for lack of space, or the disk turns red. Also good as a monthly sweep.
+description: Free disk space on macOS or Windows without deleting anything a process or another agent session is using, or the only copy of something. Leads with a ranked table of quick wins and a one-word "rec" option. Use when "free up space", "clean up my disk", "disk is full", "what's eating my disk", "reclaim space", a build or install fails for lack of space, or the disk turns red. Also good as a monthly sweep. On macOS, `/storage-reclaim full` adds a storage analysis (what keeps growing and why) and checks for duplicate git packs and old Homebrew versions.
 ---
 
 # storage-reclaim
@@ -27,6 +27,7 @@ A value that still reads as a literal `${...}` or is blank means unset.
 | `lock_dir` | `${user_config.lock_dir}` | `STORAGE_RECLAIM_LOCK_DIR` | empty, skip |
 | `worktree_suffix` | `${user_config.worktree_suffix}` | `STORAGE_RECLAIM_WORKTREE_SUFFIX` | empty, skip |
 | `metadata_only` | `${user_config.metadata_only}` | `STORAGE_RECLAIM_METADATA_ONLY` | false (the Windows scan reads it; the macOS scan doesn't yet) |
+| `chat_image_days` | `${user_config.chat_image_days}` | `STORAGE_RECLAIM_CHAT_IMAGE_DAYS` | 0, off: no chat is ever opened (macOS full mode only) |
 
 Without the plugin, read the same keys from a `## storage-reclaim config` block in CLAUDE.md. Pass set values to the scan as env vars. `project_roots` separates folders with `:` on macOS and `;` on Windows, where drive letters use the colon.
 
@@ -39,11 +40,13 @@ Keep-lists live in `~/.config/storage-reclaim/` (copied from the templates here 
 
 ## 1. Scan
 
-Run the scan from your OS file. It's read-only and takes about a minute. If the user needs room for something specific, ask how much first. When the top rows cover it, stop there.
+Run the scan from your OS file. It's read-only and takes 1 to 2 minutes on a busy machine. If the user needs room for something specific, ask how much first. When the top rows cover it, stop there.
+
+**Full mode (macOS only so far).** When the user says `full`, or asks for an analysis or what keeps growing, read `references/full.md` and run `scan.sh --full`. A plain request stays plain.
 
 ## 2. Show the table
 
-Show the QUICK WINS block exactly as printed, from its first line through the `held:` line, and nothing else from the scan unless asked. It looks like this:
+Show the QUICK WINS block exactly as printed, from its first line through the `held:` line, and nothing else from the scan unless asked. In full mode, show the STORAGE ANALYSIS block under it too. The table looks like this:
 
 ```
 QUICK WINS · 38.2 GB free

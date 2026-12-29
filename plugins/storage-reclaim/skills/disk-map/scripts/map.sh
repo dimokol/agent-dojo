@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # disk-map: read-only scan of one folder or mount. Deletes nothing, ever.
-# Usage: bash map.sh <path> [out-dir, default ~/.local/state/disk-map] [depth, default 6]
+# Usage: bash map.sh <path> [out-dir, default ~/.local/state/disk-map] [depth, default 6] [sizes-file] [sizes-depth]
+# With a sizes-file, dua lists folders down to sizes-depth (default depth + 3) in the same pass, and every
+# one of 1 MB or more goes there as "bytes<TAB>path". The snapshot itself stays at depth.
 # Writes <out-dir>/<name>-<date>.stacks (the snapshot), .txt (summary), .html (treemap)
 # and prints the summary. Needs dua (dua-cli) 2.43+ and python3. Works on macOS,
 # Linux, and Windows under Git Bash or WSL.
@@ -10,6 +12,8 @@ target=${1:?usage: map.sh <path> [out-dir] [depth]}
 out=${2:-$HOME/.local/state/disk-map}
 out=${out%/}
 depth=${3:-6}
+sizes=${4:-}
+deep=$depth; [ -n "$sizes" ] && deep=${5:-$((depth + 3))}
 here=$(cd "$(dirname "$0")" && pwd)
 install="brew install dua-cli, cargo install dua-cli, or a release binary from github.com/Byron/dua-cli/releases"
 command -v dua >/dev/null || { echo "dua is missing: $install" >&2; exit 1; }
@@ -44,8 +48,8 @@ root=$(cd "$target" && pwd)
 # `dua stacks` skips unreadable folders without a word, so read the tree from
 # `aggregate`, which marks them, and convert it to the same snapshot format.
 # The first line records how the scan was made; report.py reads it, other tools skip it.
-dua "${flags[@]}" -f bytes aggregate --no-total -d "$depth" "$target" 2>/dev/null \
-  | "$py" -I "$here/report.py" convert \
+dua "${flags[@]}" -f bytes aggregate --no-total -d "$deep" "$target" 2>/dev/null \
+  | "$py" -I "$here/report.py" convert --depth "$depth" ${sizes:+--sizes "$sizes" --min 1000000} \
       --header "root=$root depth=$depth flags=$(IFS=,; echo "${flags[*]}") when=$stamp" > "$snap" || true
 n=$(sed -n '1s/.*unreadable=\([0-9]*\).*/\1/p' "$snap")
 if [ "${n:-0}" -gt 0 ] && [ "$(uname)" = Darwin ]; then

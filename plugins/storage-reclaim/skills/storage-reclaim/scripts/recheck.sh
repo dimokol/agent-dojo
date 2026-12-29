@@ -9,7 +9,9 @@
 # A path is held when:
 #   - a process has a file open under it, or its cwd is inside it;
 #   - a command line names it, or (for a path inside a git repo) a process that isn't an agent CLI
-#     has its cwd in that repo or a command line names the repo;
+#     has its cwd in that repo or a command line names the repo. The path of a process's own binary
+#     only counts when it sits in the repo's installs or builds: a tool run from /opt/homebrew/bin
+#     (Homebrew is a git repo) isn't using /opt/homebrew/share/google-cloud-sdk;
 #   - it is an app's cache (apps.tsv in the keep-lists folder) and the app runs;
 #   - it matches never-touch.txt or holds a match, or it is or sits in a .git or .env file;
 #   - it holds a git checkout (package-manager caches aside).
@@ -25,7 +27,7 @@ while (( $# )); do
   case $1 in
     --rm) do_rm=1; shift ;;
     --) shift; break ;;
-    -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,21p' "$0"; exit 0 ;;
     *) break ;;
   esac
 done
@@ -37,10 +39,11 @@ freek() { df -k "$vol" | awk 'NR == 2 { print $4 }'; }
 gb() { awk -v b="$1" 'BEGIN { printf "%.2f", b / 1e9 }'; }
 tilde() { print -r -- "${1/#$HOME/~}"; }
 
-typeset -A PPIDOF PCMD PCWD SELF AGENT
+typeset -A PPIDOF PCMD PBIN PCWD SELF AGENT
 for l in ${(f)"$(ps -axo pid=,ppid=,command= 2>/dev/null)"}; do
   l=${l## #}; pid=${l%% *}; l=${l#* }; l=${l## #}; PPIDOF[$pid]=${l%% *}; PCMD[$pid]=${l#* }
 done
+for l in ${(f)"$(ps -axo pid=,comm= 2>/dev/null)"}; do l=${l## #}; PBIN[${l%% *}]=${${l#* }## #}; done
 # An empty or failed process list would turn every in-use check off: stop instead.
 (( ${#PCMD} >= 5 )) || { print -u2 "ps listed only ${#PCMD} processes; without a process list nothing can be checked for use, so nothing is deleted."; exit 1; }
 p=$$; while [[ -n $p && $p != (0|1) && -z ${SELF[$p]} ]]; do SELF[$p]=1; p=${PPIDOF[$p]}; done
@@ -81,7 +84,7 @@ if [[ -f $conf/apps.tsv ]]; then
 fi
 
 why() {  # why PATH: REPLY = the reason PATH is held, empty when it may go
-  local p=$1 e i pid top g hit pm=0
+  local p=$1 e i pid top g hit c pm=0
   REPLY=
   for e in $NEVER; do
     if [[ $e == *[*?]* ]]; then
@@ -130,7 +133,10 @@ why() {  # why PATH: REPLY = the reason PATH is held, empty when it may go
     done
     for pid in ${(k)PCMD}; do
       [[ -n ${SELF[$pid]}${AGENT[$pid]} ]] && continue
-      [[ ${PCMD[$pid]} == *"$top"/* ]] && { REPLY="names $(tilde "$top"), pid $pid: ${${PCMD[$pid]}[1,80]}"; return; }
+      c=${PCMD[$pid]}
+      # A binary from the repo's own installs or builds is a dev tool at work; any other is just where it lives.
+      [[ ${PBIN[$pid]} == "$top"/(|*/)(node_modules|.venv|venv|target|Pods|build|dist|.next)/* ]] || c=${c#"${PBIN[$pid]}"}
+      [[ $c == *"$top"/* ]] && { REPLY="names $(tilde "$top"), pid $pid: ${${PCMD[$pid]}[1,80]}"; return; }
     done
   fi
 }

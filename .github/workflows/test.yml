@@ -84,7 +84,12 @@ jobs:
       - name: Test storage-reclaim (macOS only)
         if: ${{ !cancelled() && runner.os == 'macOS' }}
         working-directory: plugins/storage-reclaim
-        run: bash tests/run.sh
+        # With dua the scan sizes everything in one pass; without it the suite skips those checks.
+        run: |
+          brew install dua-cli
+          fail=0
+          for t in run recheck chat-images repack brew-old; do bash "tests/$t.sh" || { echo "::error::tests/$t.sh failed"; fail=1; }; done
+          exit $fail
 
   # agent-chat on Windows: the native helper (server/agent-chat-win.exe, built on a Mac with
   # mingw-w64 by server/build-win.sh) plus the Node server. Not required yet while the port lands.
