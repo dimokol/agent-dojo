@@ -1,7 +1,7 @@
 // Read-only views over a persisted store state. Nothing here writes, locks or
 // adopts; callers pass the state they already read under the store lock.
 import { isBroadcast, readState, wakes } from './message-policy.mjs'
-import { recipientStates } from './read-index.mjs'
+import { recipientStates, rowIndex } from './read-index.mjs'
 
 const seenStatuses = new Set(['delivered', 'acked', 'received', 'handled'])
 // 'unopened': the tab came back after a VS Code relaunch and resumes when opened (unopened-tabs.mjs).
@@ -111,9 +111,10 @@ export function unreadReport(state, now, records, isUnopened = () => false) {
   for (const [room, rs] of Object.entries(state.rooms)) {
     let messages
     try { messages = records(room) } catch { damaged_rooms.push(room); continue }
+    const index = rowIndex(rs)
     for (const message of messages) {
       const at = Date.parse(message.ts)
-      for (const row of recipientStates(state, rs, message, senderId(state, message))) {
+      for (const row of recipientStates(state, rs, message, senderId(state, message), index)) {
         if (row.read_state === 'unknown_legacy') {
           const key = JSON.stringify([row.participant_id, row.agent.toLowerCase(), room])
           const entry = unknown.get(key) ?? { name: row.agent, participant_id: row.participant_id ?? null, room, count: 0, at: null }

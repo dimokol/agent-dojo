@@ -61,23 +61,31 @@ function stateOf(row, message, fixed) {
   return 'unknown_legacy'
 }
 
-export function recipientStates(state, rs, message, senderId) {
+// The room's rows by participant, for a caller that asks about many messages: building the list
+// per message made one state write cost messages times members, retired ones included.
+export function rowIndex(rs) {
+  const all = rows(rs), byParticipant = new Map()
+  for (const row of all) if (!byParticipant.has(row.participant_id)) byParticipant.set(row.participant_id, row)
+  return { all, byParticipant }
+}
+
+export function recipientStates(state, rs, message, senderId, index = rowIndex(rs)) {
   const label = (id, row) => row?.agent ?? state.participants?.[id]?.name ?? message.to
   // Dismissed open mail reads as handled; the log and any receipt stay as they were.
   // Mail to a session on another device: that device keeps its read state, the hub its delivery.
   const read = (id, row, fixed) => String(id).startsWith('remote:') ? 'remote' : isDismissed(rs, message, id) ? 'handled' : stateOf(row, message, fixed)
   const fixed = fixedRecipients(rs, message)
   if (fixed) return fixed.map(id => {
-    const row = rows(rs).find(member => member.participant_id === id)
+    const row = index.byParticipant.get(id)
     return { participant_id: id, agent: label(id, row), read_state: read(id, row, true) }
   })
   if (!isBroadcast(message.to)) {
-    const id = directTarget(rs, message), row = id && rows(rs).find(member => member.participant_id === id)
+    const id = directTarget(rs, message), row = id && index.byParticipant.get(id)
     return [{ participant_id: id, agent: label(id, row), read_state: read(id, row, false) }]
   }
   // Audience-free broadcast: an entry is proof; otherwise only a legacy row
   // that was joined before the message could have been a recipient.
-  return rows(rs).filter(row => row.deliveries[message.id] || (row.participant_id !== senderId &&
+  return index.all.filter(row => row.deliveries[message.id] || (row.participant_id !== senderId &&
     message.cursor > row.after_cursor && message.cursor <= (row.legacy_cursor ?? 0)))
     .map(row => ({ participant_id: row.participant_id, agent: row.agent, read_state: read(row.participant_id, row, false) }))
 }
