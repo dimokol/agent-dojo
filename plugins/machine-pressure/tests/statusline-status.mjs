@@ -9,11 +9,13 @@ const { sessionStatus } = await import('../statusline/server.mjs')
 const dirs = { attention: path.join(T, 'att'), said: path.join(T, 'said') }, cfg = path.join(T, 'cfg')
 for (const d of [dirs.attention, dirs.said, path.join(cfg, 'sessions')]) fs.mkdirSync(d, { recursive: true })
 let n = 0
-const check = (name, { marker, file, said, saidAge = 0 }, want) => {
+const touch = (f, age) => { const t = (Date.now() - age) / 1000; fs.utimesSync(f, t, t) }
+// Ages in ms: when the marker's status changed, when the state file was written, when the reply said it.
+const check = (name, { marker, markerAge = 0, file, fileAge = 5000, said, saidAge = 0 }, want) => {
   const id = `s-${++n}`, pid = 1000 + n
-  if (marker) fs.writeFileSync(path.join(cfg, 'sessions', `${pid}.json`), JSON.stringify({ pid, sessionId: id, status: marker }))
-  if (file) fs.writeFileSync(path.join(dirs.attention, `${id}.json`), JSON.stringify({ sessionId: id, claudePid: pid, updatedAt: new Date(Date.now() - 5000).toISOString(), ...file }))
-  if (said) { const f = path.join(dirs.said, id); fs.writeFileSync(f, said + '\n'); const t = (Date.now() - saidAge) / 1000; fs.utimesSync(f, t, t) }
+  if (marker) fs.writeFileSync(path.join(cfg, 'sessions', `${pid}.json`), JSON.stringify({ pid, sessionId: id, status: marker, statusUpdatedAt: Date.now() - markerAge }))
+  if (file) { const f = path.join(dirs.attention, `${id}.json`); fs.writeFileSync(f, JSON.stringify({ sessionId: id, claudePid: pid, updatedAt: new Date(Date.now() - fileAge).toISOString(), ...file })); touch(f, fileAge) }
+  if (said) { const f = path.join(dirs.said, id); fs.writeFileSync(f, said + '\n'); touch(f, saidAge) }
   assert.equal(sessionStatus(id, cfg, dirs)?.text ?? null, want, name); console.log('  ok   ', name)
 }
 const working = { state: 'working', reason: 'prompt' }
@@ -26,6 +28,14 @@ check('said done, turn not closed yet', { marker: 'busy', file: working, said: '
 check('quiet status can\'t hide an open question', { marker: 'busy', file: { ...working, openAsk: true }, said: 'done' }, '⚠ needs you')
 check('the Stop hook overruled it', { marker: 'idle', file: { state: 'needs-you', reason: 'raised' }, said: 'done', saidAge: 6000 }, '⚠ needs you')
 check('old status, new prompt', { marker: 'busy', file: working, said: 'done', saidAge: 60000 }, 'working')
+// 19 of 264 tabs on 2026-12-28: the hook stamps its file with the time it started, which is 3 to
+// 170 ms before the reply's own status lands, and writes it after that.
+const ago = ms => new Date(Date.now() - ms).toISOString()
+check('the Stop hook overruled it, stamped with its start', { marker: 'idle', file: { state: 'needs-you', reason: 'left-open', updatedAt: ago(900) }, fileAge: 500, said: 'done', saidAge: 800 }, '⚠ needs you')
+check('the turn failed or was interrupted', { marker: 'idle', file: working }, '⚠ needs you')
+check('interrupted, a background shell still runs', { marker: 'shell', file: working }, 'waiting')
+check('prompt just sent, the marker is still idle', { marker: 'idle', markerAge: 60000, file: working, fileAge: 50 }, 'working')
+check('no marker to ask', { file: working }, 'working')
 check('waiting, long text is cut', { marker: 'idle', file: { state: 'waiting', reason: 'said', declares: true, detail: 'x'.repeat(60) } }, `waiting on ${'x'.repeat(39)}…`)
 check('waiting on a background shell', { marker: 'shell', file: { state: 'waiting', reason: 'background', detail: 'Watch CI' } }, 'waiting: Watch CI')
 check('resumed: its background task is gone', { marker: 'idle', file: { state: 'waiting', reason: 'background', detail: 'CI', claudePid: 1 } }, '⚠ needs you')

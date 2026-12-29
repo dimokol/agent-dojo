@@ -506,7 +506,8 @@ function sample(cfg) {
 // says how the last turn ended.
 // <dir>/said/<id> is optional: a MessageDisplay hook can write the status a reply ends with there
 // ("needs you", "waiting on <what>", "done"), so it shows before the turn closes. It's used until
-// the state file is newer.
+// the state file is written again. That's the file's own time: its updatedAt is when the hook
+// started, before the reply's status landed, so the hook's verdict never showed.
 const ATTENTION_DIR = process.env.SHARED_STATUSLINE_ATTENTION_DIR || path.join(HOME, '.claude-shared', 'session-attention')
 const STATUS_COLORS = { 'needs-you': 214, working: 75, waiting: 246, done: 114 }
 const markerPids = new Map() // session id -> pid
@@ -526,7 +527,10 @@ function sessionMarker(id, configDir) {
 }
 export function sessionStatus(id, configDir = '', dirs = { attention: ATTENTION_DIR, said: path.join(DIR, 'said') }) {
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(id || '')) return null
-  const file = readJson(path.join(dirs.attention, `${id}.json`))
+  const attention = path.join(dirs.attention, `${id}.json`)
+  const file = readJson(attention)
+  let writtenAt = 0
+  try { writtenAt = fs.statSync(attention).mtimeMs } catch {}
   const marker = sessionMarker(id, configDir)
   if (!file && !marker) return null
   const needsYou = { state: 'needs-you', text: '\u26a0 needs you' }
@@ -539,12 +543,18 @@ export function sessionStatus(id, configDir = '', dirs = { attention: ATTENTION_
   let said = ''
   try {
     const f = path.join(dirs.said, id)
-    if (fs.statSync(f).mtimeMs > (Date.parse(file?.updatedAt) || 0)) said = fs.readFileSync(f, 'utf8').trim()
+    if (fs.statSync(f).mtimeMs > writtenAt) said = fs.readFileSync(f, 'utf8').trim()
   } catch {}
   if (said === 'needs you') return needsYou
   if (said === 'done') return { state: 'done', text: 'done' }
   if (said.startsWith('waiting on ')) return waiting(said.slice(11))
-  if (marker?.status === 'busy' || file?.state === 'working') return { state: 'working', text: 'working' }
+  if (marker?.status === 'busy') return { state: 'working', text: 'working' }
+  if (file?.state === 'working') {
+    // No Stop hook runs after a turn that failed or was interrupted: the marker went idle since.
+    const over = /^(idle|shell)$/.test(marker?.status) && !(marker.statusUpdatedAt < writtenAt)
+    if (!over) return { state: 'working', text: 'working' }
+    return marker.status === 'shell' ? waiting() : needsYou
+  }
   // Resumed since: its own background tasks died with the old process.
   if (marker && file?.state === 'waiting' && file.reason === 'background' && file.claudePid !== marker.pid) return needsYou
   if (file?.state === 'waiting') return waiting(file.detail, file.declares === true)
