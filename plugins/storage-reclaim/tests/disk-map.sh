@@ -77,6 +77,26 @@ check "diff: refuses a headerless snapshot" $s
 py diff "$tmp/bare.stacks" "$tmp/b.stacks" --same-root >/dev/null 2>&1 && s=ok || s=bad
 check "diff: --same-root lets it through" $s
 
+# A deeper dua pass: the snapshot is cut at its depth, sizes keep every folder of --min bytes or more.
+py convert --header "root=/r depth=2 flags=-x when=t" --depth 2 --sizes "$tmp/sizes" --min 4096 < "$tmp/agg.txt" > "$tmp/cut.stacks"
+got=$(grep -v '^#' "$tmp/cut.stacks" | LC_ALL=C sort)
+want=$(printf '%s\n' ' lead;h 4096' 'a;deep 4096' 'a;y.txt 4096' 'file.txt 4096' 'sp ace;in 8192' | LC_ALL=C sort)
+[ "$got" = "$want" ] && s=ok || s=bad; check "convert --depth: deeper folders fold into their parent" $s
+grep -q 'unreadable=2$' "$tmp/cut.stacks" && s=ok || s=bad; check "convert --depth: unreadable folders still count" $s
+grep -q "$(printf '^8192\tsp ace/in/g$')" "$tmp/sizes" && grep -q "$(printf '^4096\ta/deep/x$')" "$tmp/sizes" && ! grep -q shut "$tmp/sizes" && s=ok || s=bad
+check "convert --sizes: deep folders listed, small ones not" $s
+
+# Trend: one column per day, the newest snapshot of each, and what grew.
+snap() { printf '#disk-map root=/r depth=3 flags=-x when=%s unreadable=0\nw;play;cars %s\nw;play;misc 100000000\nw;still;x 3000000000\nshort;lived;x %s\n' "$1" "$2" "$3" > "$tmp/t-$1.stacks"; }
+snap 2026-01-01-100000 1000000000 5000000000; snap 2026-01-08-100000 3000000000 1000000; snap 2026-01-09-080000 1 1; snap 2026-01-09-200000 6000000000 1000000
+printf '#disk-map root=/other depth=3 flags=-x when=2026-01-05-100000 unreadable=0\nz;z;z 9000000000\n' > "$tmp/t-other.stacks"
+out=$(py trend "$tmp"/t-*.stacks)
+check "trend: a column per day" "$(printf '%s\n' "$out" | head -1 | grep -Eq '^GB +1 Jan +8 Jan +9 Jan$' && echo ok || echo bad)"
+check "trend: names what keeps growing and where" "$(printf '%s\n' "$out" | grep -Eq '^w/play +1\.1 +3\.1 +6\.1  keeps growing, \+5\.0, mostly cars$' && echo ok || echo bad)"
+check "trend: NOT flagged, a folder that stayed the same" "$(printf '%s\n' "$out" | grep -Eq '^w/still +3\.0 +3\.0 +3\.0$' && echo ok || echo bad)"
+case "$out" in *z/z*) s=bad;; *) s=ok;; esac; check "trend: a snapshot of another folder is left out" $s
+check "trend: one day isn't a trend" "$(has "$(py trend "$tmp/t-2026-01-01-100000.stacks")" 'two different days')"
+
 # map.sh against a stub dua and a fixed clock: version gate and name collisions.
 mkdir -p "$tmp/bin" "$tmp/tree" "$tmp/out"
 cat > "$tmp/bin/dua" <<EOF

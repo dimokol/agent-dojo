@@ -31,6 +31,16 @@ held: 3 in use 2.4 GB · 1 never-touch 0.5 GB · 1 app running 0.8 GB
 
 Reply `rec`, or the IDs you want. The agent deletes those through `recheck.sh` (`recheck.ps1` on Windows), which checks each path again right before it goes, then shows what each one freed and free space before and after. Details follow the table for anyone who wants them: worktrees, projects, what grew since the last run, the system side, and files that may be the only copy.
 
+### Full mode (macOS only so far)
+
+`/storage-reclaim full`, or asking what keeps growing, adds a storage analysis under the table: folder sizes day by day from the saved snapshots, and which subfolder is behind the growth. It also looks for:
+
+- **Duplicate git packs.** Some repos hold the same objects twice (one held 828 MB twice). The repack compares the object list before and after, and puts the old packs back if anything is missing.
+- **Old Homebrew versions.** `brew cleanup`, held back while anything still runs from an old version.
+- **Old images in Claude Code chats, off by default.** Screenshots pile up in chat history: 22 GB on one Mac. Set `chat_image_days` to 7, say, and full mode offers to replace images and PDFs older than that with a short text note. All text stays and the chat still resumes, but the images can't be had back. The row is never part of `rec`, so you have to name its ID. At 0, the default, no chat is opened. Chats of running sessions and anything in `never-touch.txt` are left alone.
+
+Windows has the plain scan only.
+
 What keeps it safe:
 - **In use.** Anything a process has open or runs inside is held back, and so is a project a command line names (`python app1/server.py` from the parent folder).
 - **Other sessions.** Locked worktrees, lock folders and session worktree folders are never proposed. A session holding a build has nothing open, so you can mark its cache `ask` in `decisions.tsv`: the row stays out of rec and names the session to ask first. Cargo build caches are `rebuild` rows and stay out of rec too.
@@ -55,6 +65,7 @@ The map files (`~/.local/state/storage-reclaim/*.html`, `*.stacks`) list every f
 | `lock_dir` | empty | Folder name your sessions use to mark active work. A project holding a lock is left alone. |
 | `worktree_suffix` | empty | Folders ending in this hold other sessions' worktrees and are left alone |
 | `metadata_only` | false | The scan works from names, sizes and dates and never reads or hashes a file. Anything it could only clear by comparing contents is held. Windows scan only for now. |
+| `chat_image_days` | 0 (off) | Full mode on macOS offers to clear images and PDFs older than this many days from Claude Code chats. At 0 no chat is opened. |
 
 Set them with `/plugin configure storage-reclaim@dimokol`. Without the plugin system, put them in a `## storage-reclaim config` block in CLAUDE.md, or set `STORAGE_RECLAIM_PROJECT_ROOTS` and the like when you run `scripts/scan.sh` or `scripts/scan.ps1` yourself.
 
@@ -65,7 +76,9 @@ Set them with `/plugin configure storage-reclaim@dimokol`. Without the plugin sy
 ## Requirements
 
 - macOS: zsh, `lsof`, python3. `dua` 2.43 or newer for the map and the what-grew diff; without it sizes come from `du`, which is slower.
-- Windows: Windows PowerShell 5.1, which ships with Windows, and git. No what-grew diff yet.
+- Windows: Windows PowerShell 5.1, which ships with Windows, and git. No what-grew diff and no full mode yet.
 - Linux: disk-map only. There's no cleanup scan yet.
 
-`gh` is optional on both, for squash-merged worktrees. Tests: `bash tests/run.sh` (macOS), `powershell -NoProfile -ExecutionPolicy Bypass -File tests\run.ps1` (Windows) and `bash tests/disk-map.sh` (macOS and Linux).
+`gh` is optional on both, for squash-merged worktrees. Homebrew is optional too: full mode looks for old versions only when `brew` is there.
+
+Tests are in `tests/`: `run.sh`, `recheck.sh`, `chat-images.sh`, `brew-old.sh` and `repack.sh` on macOS, `disk-map.sh` on macOS and Linux, and `powershell -NoProfile -ExecutionPolicy Bypass -File tests\run.ps1` on Windows.

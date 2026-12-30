@@ -1,7 +1,7 @@
 {
   "name": "storage-reclaim",
-  "version": "0.4.0",
-  "description": "Disk cleanup for macOS and Windows that leads with a ranked table of quick wins, skips anything a process or another agent session is using, and deletes only what you approve. Bundles disk-map, a read-only treemap and what-grew diff for any disk.",
+  "version": "0.5.0",
+  "description": "Disk cleanup for macOS and Windows that leads with a ranked table of quick wins, skips anything a process or another agent session is using, and deletes only what you approve. On macOS, full mode adds what keeps growing, duplicate git packs and old Homebrew versions. Bundles disk-map, a read-only treemap and what-grew diff for any disk.",
   "author": { "name": "dimokol" },
   "repository": "https://github.com/dimokol/agent-dojo",
   "license": "MIT",
@@ -36,6 +36,12 @@
       "title": "Metadata only",
       "description": "Never read or hash your files: the scan works from names, sizes and dates and holds back anything it could only clear by comparing contents. Windows scan only for now.",
       "default": false
+    },
+    "chat_image_days": {
+      "type": "number",
+      "title": "Clear chat images after (days)",
+      "description": "Full mode on macOS can offer to replace screenshots, images and PDFs older than this many days in your Claude Code chats with a short text note. They can't be had back, so the row is never part of rec. 0 means off: no chat is opened.",
+      "default": 0
     }
   }
 }
