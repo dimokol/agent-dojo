@@ -533,13 +533,20 @@ export function sessionStatus(id, configDir = '', dirs = { attention: ATTENTION_
   try { writtenAt = fs.statSync(attention).mtimeMs } catch {}
   const marker = sessionMarker(id, configDir)
   if (!file && !marker) return null
+  // what: the open question, or what was left open. Why (2027-01-01): 99 of 277 "needs you" replies
+  // in two days repeated an older request without explaining it, so the mark looked empty.
   const needsYou = { state: 'needs-you', text: '\u26a0 needs you' }
+  const needsYouFor = what => {
+    const t = String(what || '').replace(/\*\*|__|`/g, '').replace(/^\s*\d+[.)]\s+/, '').replace(/\s+/g, ' ').trim()
+    return t ? { ...needsYou, what: t } : needsYou
+  }
   // Without a stated status, detail is a task's name: "waiting: Watch CI".
   const waiting = (what, on = true) => {
     const t = String(what || '').replace(/\s+/g, ' ').trim()
     return { state: 'waiting', text: t ? `waiting${on || /^reply from /.test(t) ? ' on' : ':'} ${t.length > 40 ? t.slice(0, 39) + '\u2026' : t}` : 'waiting' }
   }
-  if (marker?.status === 'waiting' || file?.openAsk) return needsYou
+  if (marker?.status === 'waiting') return needsYou // a permission prompt or a question on screen
+  if (file?.openAsk) return needsYouFor(file.reason === 'undeclared' ? '' : file.ask)
   let said = ''
   try {
     const f = path.join(dirs.said, id)
@@ -559,7 +566,7 @@ export function sessionStatus(id, configDir = '', dirs = { attention: ATTENTION_
   if (marker && file?.state === 'waiting' && file.reason === 'background' && file.claudePid !== marker.pid) return needsYou
   if (file?.state === 'waiting') return waiting(file.detail, file.declares === true)
   if (file?.state === 'done') return { state: 'done', text: 'done' }
-  if (file?.state === 'needs-you') return needsYou
+  if (file?.state === 'needs-you') return needsYouFor(/^(left-open|stale|peer-gone)$/.test(file.reason) ? file.detail : '')
   return null // a new session that hasn't been asked anything
 }
 
@@ -653,7 +660,14 @@ export async function render(input, configDir = '', env = requestEnv('', configD
       }
       if (spec.type === 'text') { if (spec.text) parts.push(paint(spec.color ?? null, spec.text)); continue }
       if (spec.type === 'account') { const a = accountText(spec, configDir); parts.push(paint(a.warn ? spec.warnColor ?? 'yellow' : spec.color ?? accountColor(configDir), a.text)); continue }
-      if (spec.type === 'status') { const st = sessionStatus(input.session_id, configDir); if (st) parts.push(paint(spec.colors?.[st.state] ?? STATUS_COLORS[st.state], st.text)); continue }
+      if (spec.type === 'status') {
+        const st = sessionStatus(input.session_id, configDir)
+        const color = st && (spec.colors?.[st.state] ?? STATUS_COLORS[st.state])
+        // What it needs has a line of its own: in this one it would push the limits out of the window.
+        if (st?.what) out.push(paint(color, `${st.text}: ${st.what}`))
+        else if (st) parts.push(paint(color, st.text))
+        continue
+      }
       const text = (await segment(spec.type, input, ctx)) || spec.fallback
       if (text) parts.push(paint(spec.color ?? cfg.colors?.[spec.type] ?? DEFAULT_COLORS[spec.type] ?? null, text))
     }
