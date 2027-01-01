@@ -42,6 +42,7 @@ Reply `rec`, or the IDs you want. The agent deletes those through `recheck.sh` (
 Windows has the plain scan only.
 
 What keeps it safe:
+- **Never a whole drive.** The delete scripts refuse the whole run, before the first delete, when one path is a drive, a volume, a home folder, a system folder or a main folder such as Documents or AppData, or isn't a full path. A command that came out wrong can't take a disk with it.
 - **In use.** Anything a process has open or runs inside is held back, and so is a project a command line names (`python app1/server.py` from the parent folder).
 - **Other sessions.** Locked worktrees, lock folders and session worktree folders are never proposed. A session holding a build has nothing open, so you can mark its cache `ask` in `decisions.tsv`: the row stays out of rec and names the session to ask first. Cargo build caches are `rebuild` rows and stay out of rec too.
 - **Running apps.** A browser keeps its cache files closed between page loads. `apps.tsv` maps a cache to its app, and the cache is held while the app runs.

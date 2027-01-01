@@ -4,7 +4,15 @@
 # Usage: zsh recheck.sh [--rm] [--] PATH...
 #   Without --rm it only reports. With --rm it deletes every path that passes and prints, per path,
 #   the size du measured and what df gained, then free space before and after.
-#   Exit 0 when every path passed (or went), 1 when any was held.
+#   Exit 0 when every path passed (or went), 1 when any was held, 2 on bad usage or a refused run.
+#
+# The whole run is refused, before anything is deleted, when one path:
+#   - is / or a folder right under it (/Users, /System, /Library, ...), a whole volume, the home folder
+#     or one of its main folders (Library, Documents, Desktop, Downloads, ...), or a folder above one;
+#   - doesn't start with / or ~/, or is empty.
+# One broken path means the command came out wrong, so its other paths can't be trusted either. On
+# 2027-01-01 a command on Windows passed each letter of a path as a path of its own, and one of them
+# meant the whole drive. The same check runs once more right before each delete.
 #
 # A path is held when:
 #   - a process has a file open under it, or its cwd is inside it;
@@ -27,17 +35,54 @@ while (( $# )); do
   case $1 in
     --rm) do_rm=1; shift ;;
     --) shift; break ;;
-    -h|--help) sed -n '2,21p' "$0"; exit 0 ;;
+    -h|--help) awk 'NR > 1 { if (!/^#/) exit; print }' "$0"; exit 0 ;;
     *) break ;;
   esac
 done
 (( $# )) || { print -u2 "usage: zsh recheck.sh [--rm] [--] PATH..."; exit 2; }
 
+# The lock. Checked for every path before the first one is touched, and again right before each delete.
+[[ $HOME == /?* ]] || { print -u2 "HOME is '$HOME', not a home folder, so nothing is deleted."; exit 2; }
+zmodload -F zsh/stat b:zstat || { print -u2 "zsh/stat is missing; without it a volume can't be told from a folder, so nothing is deleted."; exit 2; }
+typeset -a KEPT
+KEPT=("$HOME" "$HOME"/{Library,Library/Application\ Support,Library/Containers,Library/Group\ Containers,Library/Preferences,Library/Mobile\ Documents,Library/CloudStorage,Library/Keychains,Applications,Desktop,Documents,Downloads,Movies,Music,Pictures,Public,.ssh,.config}
+      /Applications /Library /System/Library /System/Volumes/Data /System/Volumes/Data/Users /Users/Shared /private/etc /private/tmp /private/var /usr/bin /usr/lib /usr/local /opt/homebrew)
+locked() {  # locked PATH: REPLY = why no run may delete it, empty when it may go
+  local p=$1 e a b
+  REPLY=
+  [[ $p == /?*/?* ]] || { REPLY="the whole disk or a folder right under it"; return; }
+  [[ ${(L)p} == /users/[^/]## || $p == /home/[^/]## || ${(L)p} == /volumes/[^/]## ]] && { REPLY="a whole home folder or volume"; return; }
+  for e in $KEPT; do
+    # Up from the place itself: a folder above it is as bad. -ef sees through links and letter case.
+    while [[ $e == /?* ]]; do
+      [[ ${(L)p} == ${(L)e} || $p -ef $e ]] && { REPLY="it is or holds $(tilde "$e")"; return; }
+      e=${e:h}
+    done
+  done
+  if [[ -d $p && ! -L $p ]]; then
+    a=$(zstat +device -- "$p" 2>/dev/null); b=$(zstat +device -- "${p:h}" 2>/dev/null)
+    [[ -n $a && $a == $b ]] || { REPLY="a whole volume"; return; }
+  fi
+}
+tilde() { print -r -- "${1/#$HOME/~}"; }
+typeset -a refused
+for p in "$@"; do
+  [[ $p == '~' || $p == '~/'* ]] && p=$HOME${p#\~}
+  if [[ -z ${p// /} ]]; then refused+=("REFUSED '$p'  (an empty path)"); continue; fi
+  if [[ $p != /* ]]; then refused+=("REFUSED '$p'  (not a full path)"); continue; fi
+  locked "${p:a}"; [[ -z $REPLY ]] && locked "${p:A}"
+  [[ -n $REPLY ]] && refused+=("REFUSED '$p'  ($REPLY)")
+done
+if (( $#refused )); then
+  print -rl -- $refused
+  print -r -- "nothing was deleted: $#refused of $# paths can't be right, so the whole run is refused. Look at the command that built them."
+  exit 2
+fi
+
 conf="${XDG_CONFIG_HOME:-$HOME/.config}/storage-reclaim"
 vol=$HOME; [[ -d /System/Volumes/Data ]] && vol=/System/Volumes/Data
 freek() { df -k "$vol" | awk 'NR == 2 { print $4 }'; }
 gb() { awk -v b="$1" 'BEGIN { printf "%.2f", b / 1e9 }'; }
-tilde() { print -r -- "${1/#$HOME/~}"; }
 
 typeset -A PPIDOF PCMD PBIN PCWD SELF AGENT
 for l in ${(f)"$(ps -axo pid=,ppid=,command= 2>/dev/null)"}; do
@@ -143,7 +188,8 @@ why() {  # why PATH: REPLY = the reason PATH is held, empty when it may go
 
 f0=$(freek); bad=0
 for p in "$@"; do
-  p=${p/#\~/$HOME}; while [[ $p == ?*/ ]]; do p=${p%/}; done
+  [[ $p == '~' || $p == '~/'* ]] && p=$HOME${p#\~}
+  while [[ $p == ?*/ ]]; do p=${p%/}; done
   [[ -e $p || -L $p ]] || { print -r -- "gone   $(tilde "$p")"; continue; }
   p=${p:a}
   # lsof reports real paths, so a path given through a symlink is checked as its real path too.
@@ -151,6 +197,8 @@ for p in "$@"; do
   if [[ -n $REPLY ]]; then print -r -- "HELD   $(tilde "$p")  ($REPLY)"; bad=1; continue; fi
   if (( ! do_rm )); then print -r -- "ok     $(tilde "$p")"; continue; fi
   k=$(du -xsk "$p" 2>/dev/null | awk '{ print $1 }'); b=$(freek)
+  locked "$p"; [[ -z $REPLY ]] && locked "${p:A}"
+  [[ -n $REPLY ]] && { print -r -- "REFUSED $(tilde "$p")  ($REPLY)"; bad=1; continue; }
   rm -rf -- "$p" 2>/dev/null || { chmod -R u+w -- "$p" 2>/dev/null; rm -rf -- "$p" 2>/dev/null; }
   a=$(freek)
   if [[ -e $p ]]; then print -r -- "PARTLY $(tilde "$p")  (still there after chmod -R u+w; check permissions)"; bad=1

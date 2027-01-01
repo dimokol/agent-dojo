@@ -3,7 +3,15 @@
 # Usage: powershell -NoProfile -ExecutionPolicy Bypass -File recheck.ps1 [-Rm] PATH...
 #   Without -Rm it only reports. With -Rm it deletes every path that passes and prints, per path,
 #   the size it measured and what the drive gained, then free space before and after.
-#   Exit 0 when every path passed (or went), 1 when any was held, 2 on bad usage.
+#   Exit 0 when every path passed (or went), 1 when any was held, 2 on bad usage or a refused run.
+#
+# The whole run is refused, before anything is deleted, when one path:
+#   - is a drive, a Windows folder (Windows, Program Files, ProgramData, Users), the user's profile or
+#     one of its main folders (AppData, Documents, Desktop, Downloads, ...), or a folder above one;
+#   - isn't a full path (C:\...), or is empty, or holds a wildcard or a quote.
+# One broken path means the command came out wrong, so its other paths can't be trusted either. On
+# 2027-01-01 a command that should have cleared the npm cache passed each letter of that path as a path
+# of its own, and its "\" means the whole drive. Delete() checks the same list again by itself.
 #
 # A path is held when:
 #   - a process runs from it (its executable is inside), or its cwd is inside it;
@@ -26,8 +34,8 @@ $ErrorActionPreference = 'Continue'
 Set-StrictMode -Off
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $env:GIT_OPTIONAL_LOCKS = '0'
-$Paths = @($Paths | Where-Object { $_ -and $_ -ne '--' })
-if (-not $Paths) { [Console]::Error.WriteLine('usage: recheck.ps1 [-Rm] PATH...'); exit 2 }
+$Paths = @($Paths | Where-Object { $_ -ne '--' })
+if (-not $Paths.Count) { [Console]::Error.WriteLine('usage: recheck.ps1 [-Rm] PATH...'); exit 2 }
 
 Add-Type -TypeDefinition @'
 using System;
@@ -130,16 +138,42 @@ public static class SRRecheck {
         return null;
     }
 
+    // Places no run may delete, whatever the checks before said. Kept holds full paths; a folder above
+    // one of them is as bad as the place itself. Returns what path is, or null when it may go.
+    static string[] Kept;
+    static readonly Regex Full = new Regex(@"^[A-Za-z]:\\[^\\]");
+    static readonly Regex Win = new Regex(@"^[A-Za-z]:\\(Users\\[^\\]+|Windows|Program Files|Program Files \(x86\)|ProgramData|Users|Recovery|System Volume Information|\$Recycle\.Bin)$", RegexOptions.IgnoreCase);
+    public static void Keep(string[] kept) { Kept = kept; }
+    public static string Locked(string path) {
+        if (Kept == null || Kept.Length == 0) return "the list of protected folders is missing";
+        if (string.IsNullOrEmpty(path) || !Full.IsMatch(path)) return "a whole drive, or not a full path";
+        string p = path.TrimEnd('\\');
+        if (Win.IsMatch(p)) return "a Windows folder or a whole profile";
+        foreach (var k in Kept) {
+            if (string.Equals(k, p, StringComparison.OrdinalIgnoreCase)) return "a main folder";
+            if (k.StartsWith(p + "\\", StringComparison.OrdinalIgnoreCase)) return "it holds " + k;
+        }
+        return null;
+    }
+
+    // The only way in from the script. Throws for a locked place, by its own path and by its real one.
+    public static bool Delete(string path) {
+        string why = Locked(path);
+        if (why == null && !IsLink(path)) { string r = Real(path); if (r != null) why = Locked(r); }
+        if (why != null) throw new InvalidOperationException("refused to delete " + path + ": " + why);
+        return Clear(path);
+    }
+
     // Deletes path without ever going through a link: a junction or symlink is removed as a link,
     // and its target is left alone. Read-only files are made writable first. Returns false when
     // something is still there.
-    public static bool Delete(string path) {
+    static bool Clear(string path) {
         long a = Attr(path); if (a < 0) return true;
         string x = Ext(path);
         if ((a & DIR) != 0) {
             if ((a & REPARSE) == 0) {
                 foreach (var e in List(path)) {
-                    if (e.Dir && !e.Link) Delete(e.Path);
+                    if (e.Dir && !e.Link) Clear(e.Path);
                     else if (e.Dir) RemoveDirectoryW(Ext(e.Path));
                     else DeleteOneFile(e.Path);
                 }
@@ -189,7 +223,8 @@ public static class SRRecheck {
 }
 '@
 
-$H = $env:USERPROFILE.TrimEnd('\')
+$H = "$env:USERPROFILE".TrimEnd('\')
+if ($H -notmatch '^[A-Za-z]:\\[^\\]') { [Console]::Error.WriteLine("USERPROFILE is '$H', not a profile folder, so nothing is deleted."); exit 2 }
 $inv = [Globalization.CultureInfo]::InvariantCulture
 function Full([string]$p) {
     if (-not $p) { return $null }
@@ -330,6 +365,30 @@ function Why([string]$p) {
     return $null
 }
 
+# Checked for every path before the first one is touched.
+$KEPT = @($H) + @('AppData', 'AppData\Local', 'AppData\LocalLow', 'AppData\Roaming', 'Desktop', 'Documents', 'Downloads', 'Music', 'Pictures', 'Videos', 'OneDrive', '.ssh', '.config' | ForEach-Object { "$H\$_" })
+foreach ($v in 'SystemRoot', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432', 'ProgramData', 'PUBLIC', 'APPDATA', 'LOCALAPPDATA', 'OneDrive') { $KEPT += [Environment]::GetEnvironmentVariable($v) }
+foreach ($v in 'Desktop', 'MyDocuments', 'MyMusic', 'MyPictures', 'MyVideos', 'UserProfile', 'Windows', 'System') { $KEPT += [Environment]::GetFolderPath($v) }   # also when moved to another drive
+$KEPT = @($KEPT | ForEach-Object { Full $_ } | Where-Object { $_ -match '^[A-Za-z]:\\[^\\]' })
+$KEPT += @($KEPT | ForEach-Object { [SRRecheck]::Real($_) } | Where-Object { $_ -match '^[A-Za-z]:\\[^\\]' })
+[SRRecheck]::Keep([string[]]@($KEPT | Select-Object -Unique))
+function Broken([string]$raw) {
+    if (-not "$raw".Trim()) { return 'an empty path' }
+    $t = $raw.Trim().Trim('"') -replace '/', '\' -replace '^\\\\\?\\(?=[A-Za-z]:)', ''
+    if ($t -match '[*?"<>|]') { return 'a wildcard or a stray quote' }
+    if ($t -ne '~' -and -not $t.StartsWith('~\') -and $t -notmatch '^[A-Za-z]:\\') { return 'not a full path' }
+    $p = Full $raw
+    $why = [SRRecheck]::Locked($p)
+    if (-not $why) { $r = [SRRecheck]::Real($p); if ($r) { $why = [SRRecheck]::Locked($r) } }
+    return $why
+}
+$refused = @(foreach ($raw in $Paths) { $why = Broken $raw; if ($why) { "REFUSED '$raw'  ($why)" } })
+if ($refused.Count) {
+    $refused
+    "nothing was deleted: $($refused.Count) of $($Paths.Count) paths can't be right, so the whole run is refused. Look at the command that built them."
+    exit 2
+}
+
 function FreeOn([string]$root) { try { return ([IO.DriveInfo]::new($root)).AvailableFreeSpace } catch { return 0 } }
 $f0 = @{}; $bad = 0
 foreach ($raw in $Paths) {
@@ -343,7 +402,8 @@ foreach ($raw in $Paths) {
     if (-not $f0.ContainsKey($root)) { $f0[$root] = FreeOn $root }
     $size = [SRRecheck]::Measure($p); $b = FreeOn $root
     $link = [SRRecheck]::IsLink($p)
-    $gone = [SRRecheck]::Delete($p)
+    $gone = $false
+    try { $gone = [SRRecheck]::Delete($p) } catch { "REFUSED $(Tilde $p)  ($($_.Exception.InnerException.Message))"; $bad = 1; continue }
     $a = FreeOn $root
     if (-not $gone) { "PARTLY $(Tilde $p)  (still there: a file is open or not ours to delete; close what uses it and run this again)"; $bad = 1 }
     elseif ($link) { "freed  $(Tilde $p)  (a link: removed the link, its target stays)" }
