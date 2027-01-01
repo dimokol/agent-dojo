@@ -265,6 +265,53 @@ Check 'recheck -Rm removes a folder holding a junction' (-not (Test-Path -Litera
 Check "recheck -Rm never empties a junction's target" (Test-Path -LiteralPath "$fake\store2\keep.bin")
 Check 'recheck -Rm removes a junction given as a path as a link only' ((-not (Test-Path -LiteralPath "$L\alink")) -and (Test-Path -LiteralPath "$fake\store3\keep.bin") -and $o.Contains('its target stays'))
 
+# Whole drives and main folders. -Rm only ever gets paths inside $fake here: a drive letter that subst
+# points at a folder in it, and the fake profile. The real C:\ is asked about without -Rm.
+$drv = "$fake\drive"; MB "$drv\own\keep.bin" 1; MB "$drv\junk\x" 1; $mark = Split-Path -Leaf $fake; Txt "$drv\$mark" 'x'
+$mine = $false   # the letter counts only when our own marker is seen through it
+foreach ($letter in 'X', 'Y', 'W', 'V', 'U', 'T') {
+    if ([IO.Directory]::Exists("${letter}:\")) { continue }
+    & subst "${letter}:" $drv 2>&1 | Out-Null
+    if ([IO.File]::Exists("${letter}:\$mark")) { $mine = $true; break }
+}
+Check 'a folder stands in as a drive' $mine
+if ($mine) {
+    $o = RRun @('-Rm', "${letter}:\"); $st = $status
+    Check 'lock: -Rm on a whole drive deletes nothing and exits 2' ((Test-Path -LiteralPath "$drv\own\keep.bin") -and (Test-Path -LiteralPath "$drv\junk\x") -and $st -eq 2 -and $o.Contains('a whole drive'))
+    $o = RRun @('-Rm', "${letter}:\junk", "${letter}:\"); $st = $status
+    Check 'lock: one bad path refuses the whole run, the good path stays too' ((Test-Path -LiteralPath "$drv\junk\x") -and $st -eq 2)
+    $o = RRun @('-Rm', "${letter}:\junk\.."); Check 'lock: a path that climbs up to the drive' ((Test-Path -LiteralPath "$drv\own\keep.bin") -and $status -eq 2)
+    New-Item -ItemType Directory -Force -Path "$drv\Windows\x", "$drv\Users\someone\x" | Out-Null
+    $o = RRun @('-Rm', "${letter}:\Windows"); Check 'lock: a Windows folder on any drive' ((Test-Path -LiteralPath "$drv\Windows\x") -and $status -eq 2)
+    $o = RRun @('-Rm', "${letter}:\Users\someone"); Check "lock: somebody else's profile" ((Test-Path -LiteralPath "$drv\Users\someone\x") -and $status -eq 2)
+    $o = RRun @('-Rm', "${letter}:\junk"); Check 'lock: a folder one level down a drive still goes' (-not (Test-Path -LiteralPath "$drv\junk") -and (Test-Path -LiteralPath "$drv\own\keep.bin") -and $status -eq 0)
+    & subst "${letter}:" /d
+}
+MB "$L\other\x" 1
+foreach ($bad in $U, '~', "$U\AppData", $L, $A, $D, "$U\Downloads", $fake) {
+    $o = RRun @('-Rm', "$L\other", $bad)
+    Check "lock: $($bad.Replace($fake, '<fake>'))" ((Test-Path -LiteralPath "$L\other\x") -and (Test-Path -LiteralPath "$D\idle-app") -and $status -eq 2 -and $o.Contains('REFUSED'))
+}
+# The command that went wrong on 2027-01-01: one path, handed over letter by letter.
+$letters = [string[]]'C:\Users\me\AppData\Local\npm_cache'.ToCharArray()
+$o = RRun $letters
+Check 'lock: a path that came apart into letters is refused' ($status -eq 2 -and $o.Contains("REFUSED '\'  (not a full path)") -and $o -notmatch '(?m)^ok ')
+$o = RRun @('C:\', 'C:/', 'c:\.', 'C:', '\', '/', '\\?\C:\', '\\localhost\C$', 'C:\Users', 'C:\Windows', 'C:\Program Files', 'C:\PROGRA~1', 'C:\Users\..', 'C:\*', 'node_modules', '..\x', '\Windows')
+Check 'lock: every way to write the real drive and its main folders' ($status -eq 2 -and ([regex]::Matches($o, "(?m)^REFUSED ")).Count -eq 17)
+$o = RRun @("$L\other"); Check 'lock: an ordinary path still passes' ($o.Contains('ok     ~\AppData\Local\other') -and $status -eq 0)
+# Delete() itself, without the checks in front of it. Its text only names a folder inside $fake.
+$src = [IO.File]::ReadAllText($rc); $cs = [regex]::Match($src, "(?s)Add-Type -TypeDefinition @'\r?\n(.*?)\r?\n'@").Groups[1].Value
+Add-Type -TypeDefinition $cs
+MB "$fake\last\home\x" 1; MB "$fake\last\free\x" 1
+function Gone([string]$p) { try { [SRRecheck]::Delete($p) } catch { 'threw' } }
+Check 'last lock: Delete refuses everything until it has the list' ((Gone "$fake\last\free") -eq 'threw' -and (Test-Path -LiteralPath "$fake\last\free\x"))
+[SRRecheck]::Keep([string[]]@("$fake\last\home"))
+Check 'last lock: Delete refuses a main folder and the folder above it' ((Gone "$fake\last\home") -eq 'threw' -and (Gone "$fake\last") -eq 'threw' -and (Test-Path -LiteralPath "$fake\last\home\x"))
+cmd /c mklink /J "$fake\last\way" "$fake\last" | Out-Null
+Check 'last lock: also through a junction on the way' ((Gone "$fake\last\way\home") -eq 'threw' -and (Test-Path -LiteralPath "$fake\last\home\x"))
+Check 'last lock: Locked names a drive' ([SRRecheck]::Locked('C:\') -match 'whole drive')
+Check 'last lock: a free folder goes' ((Gone "$fake\last\free") -eq $true -and -not (Test-Path -LiteralPath "$fake\last\free"))
+
 # First run without keep-lists copies the templates.
 Remove-Item -LiteralPath $conf -Recurse -Force
 $null = Run @{}

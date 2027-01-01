@@ -12,7 +12,7 @@ fake=$(cd "$fake" && pwd -P)
 pids=()
 trap 'kill "${pids[@]}" 2>/dev/null; rm -rf "${fake:?}"' EXIT
 repo() { mkdir -p "$1"; git -c init.defaultBranch=main -C "$1" init -q; }
-run() { out=$(env -u XDG_CONFIG_HOME HOME="$fake" zsh "$recheck" "$@" 2>&1); }
+run() { out=$(env -u XDG_CONFIG_HOME HOME="$fake" zsh "$recheck" "$@" 2>&1); st=$?; }
 as() { (cd "$1" && shift && n=$1 && shift && exec -a "$n" perl -e 'sleep 120' -- "$@") & pids+=($!); disown $!; }
 
 # A package manager that is itself a git repo, with a watcher run from its bin folder.
@@ -52,6 +52,29 @@ run "$T/share/x"
 case "$out" in "HELD "*) s=ok;; *) s=bad;; esac; check "held: one of two processes names the repo" $s
 run --rm "$fake/plain/cache" "$P/.next"
 [ ! -e "$fake/plain/cache" ] && [ -e "$P/.next/a" ] && s=ok || s=bad; check "--rm deletes the free one and keeps the held one" $s
+
+# The whole disk and main folders. --rm only ever gets paths inside $fake here, which is also HOME;
+# the real / is asked about without --rm.
+mkdir -p "$fake/Library/Application Support/app" "$fake/Documents/work" "$fake/free/one"; echo x > "$fake/Documents/work/a"; echo x > "$fake/free/one/a"
+ln -s "$fake" "$fake/free/way"
+for bad in "$fake" "$fake/" '~' '~/' "$fake/Documents" "$fake/Library" "$fake/Library/Application Support" "$fake/free/.." "$fake/free/way/Documents"; do
+  run --rm "$fake/free/one" "$bad"
+  [ "$st" = 2 ] && [ -e "$fake/free/one/a" ] && [ -e "$fake/Documents/work/a" ] && case "$out" in *REFUSED*) true;; *) false;; esac && s=ok || s=bad
+  check "lock: ${bad/"$fake"/<home>} refuses the whole run" $s
+done
+if [ -e "$fake/library" ]; then
+  run --rm "$fake/library"; [ "$st" = 2 ] && [ -e "$fake/Library" ] && s=ok || s=bad; check "lock: letter case doesn't get round it" $s
+fi
+n=0; want=0
+for bad in / // /. /Users /System /Library /Applications /Volumes /private /usr /etc /tmp /usr/bin /tmp/.. /Users/someone /Volumes/Stick "$HOME" "$(dirname "$HOME")" "$(dirname "$fake")" '' ' ' node_modules ../x -rm; do
+  run "$bad"; want=$((want + 1)); case "$st:$out" in 2:*REFUSED*) n=$((n + 1));; *) echo "       let through: '$bad'";; esac
+done
+[ "$n" = "$want" ] && s=ok || s=bad; check "lock: every way to write the real disk and its main folders" $s
+run C : '\' U s e r s; case "$st:$out" in 2:*"REFUSED 'C'"*) s=ok;; *) s=bad;; esac; check "lock: a path that came apart into letters" $s
+for v in /System/Volumes/VM /System/Volumes/Preboot /dev/shm; do
+  [ -d "$v" ] && { run "$v"; case "$st:$out" in 2:*"a whole volume"*) s=ok;; *) s=bad;; esac; check "lock: a mounted volume ($v)" $s; break; }
+done
+run --rm "$fake/free/one"; [ "$st" = 0 ] && [ ! -e "$fake/free/one" ] && [ -e "$fake/Documents/work/a" ] && s=ok || s=bad; check "lock: an ordinary folder still goes" $s
 
 [ "$fail" -eq 0 ] && echo "all passed" || echo "failures"
 exit "$fail"
